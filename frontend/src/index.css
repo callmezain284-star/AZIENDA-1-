@@ -116,6 +116,73 @@
   background: #eceef1;
 }
 
+.assistant-hud {
+  filter: drop-shadow(0 0 18px rgb(45 202 255 / 28%));
+}
+
+.assistant-hud .hud-rotor-slow,
+.assistant-hud .hud-rotor-reverse,
+.assistant-hud .hud-rotor-fast,
+.assistant-hud .hud-particles {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.assistant-hud .hud-rotor-slow {
+  animation: assistant-hud-spin 42s linear infinite;
+}
+
+.assistant-hud .hud-rotor-reverse {
+  animation: assistant-hud-spin 32s linear infinite reverse;
+}
+
+.assistant-hud .hud-rotor-fast {
+  animation: assistant-hud-spin 24s linear infinite;
+}
+
+.assistant-hud .hud-particles {
+  animation: assistant-hud-spin 100s linear infinite reverse;
+}
+
+.assistant-hud-listening {
+  filter: drop-shadow(0 0 24px rgb(45 202 255 / 44%));
+}
+
+.assistant-hud-listening .hud-rotor-slow { animation-duration: 28s; }
+.assistant-hud-listening .hud-rotor-reverse { animation-duration: 24s; }
+.assistant-hud-listening .hud-rotor-fast { animation-duration: 17s; }
+
+.assistant-hud-speaking {
+  filter: drop-shadow(0 0 34px rgb(45 202 255 / 58%));
+}
+
+.assistant-hud-speaking .hud-rotor-slow { animation-duration: 20s; }
+.assistant-hud-speaking .hud-rotor-reverse { animation-duration: 16s; }
+.assistant-hud-speaking .hud-rotor-fast { animation-duration: 11s; }
+.assistant-hud-speaking .hud-aura { animation: assistant-hud-pulse 1.2s ease-in-out infinite; }
+
+.assistant-hud-thinking .hud-rotor-slow { animation-duration: 12s; }
+.assistant-hud-thinking .hud-rotor-reverse { animation-duration: 9s; }
+.assistant-hud-thinking .hud-rotor-fast { animation-duration: 7s; }
+
+@keyframes assistant-hud-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes assistant-hud-pulse {
+  50% { opacity: .34; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-hud .hud-rotor-slow,
+  .assistant-hud .hud-rotor-reverse,
+  .assistant-hud .hud-rotor-fast,
+  .assistant-hud .hud-particles,
+  .assistant-hud .hud-aura {
+    animation: none;
+  }
+}
+
 .invoice-auto-download > :not(.invoice-auto-download-status) {
   visibility: hidden;
 }

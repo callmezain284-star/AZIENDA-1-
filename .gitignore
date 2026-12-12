@@ -93,3 +93,7 @@ android-sdk/
 **/.emergent/recordings/
 super-iq-foam.zip
 .config/gh/
+*.env
+credentials.json
+*.key
+.credentials

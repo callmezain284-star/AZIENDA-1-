@@ -16,6 +16,7 @@ const Login = lazy(() => import("@/pages/Login"));
 const SharedInvoice = lazy(() => import("@/pages/SharedInvoice"));
 const SharedWarehouseReport = lazy(() => import("@/pages/SharedWarehouseReport"));
 const Dashboard = lazy(pageLoaders["/"]);
+const Assistant = lazy(pageLoaders["/assistant"]);
 const Customers = lazy(pageLoaders["/customers"]);
 const Suppliers = lazy(pageLoaders["/suppliers"]);
 const ClientPayments = lazy(pageLoaders["/client-payments"]);
@@ -292,6 +293,7 @@ function AppRouter() {
           <Route path="/shared-warehouse-report/:token" element={<Suspense fallback={<RouteLoading />}><SharedWarehouseReport /></Suspense>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
+            <Route path="/assistant" element={<GlobalOwnerOnly><Assistant /></GlobalOwnerOnly>} />
             <Route path="/customers" element={<Customers />} />
             <Route path="/suppliers" element={<Suppliers />} />
             <Route path="/client-payments" element={<ClientPayments />} />

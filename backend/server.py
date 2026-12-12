@@ -19504,7 +19504,12 @@ async def confirm_grv(grv_id: str, user=Depends(get_current_user)):
             if received_order:
                 await emit_workflow_event("purchase_order.received", received_order)
         return updated
-    except HTTPException:
+    except HTTPException as error:
+        await db.assistant_actions.update_one({"id": action_id}, {"$set": {
+            "status": "failed",
+            "failed_at": now_iso(),
+            "error": str(error.detail),
+        }})
         raise
     except Exception:
         logging.exception("GRV confirmation failed; retry is safe because stock movement keys are idempotent")
@@ -23703,24 +23708,54 @@ async def assistant_search_invoices(query: str, status: Optional[str], limit: in
     ]
 
 async def assistant_search_stock(query: str, limit: int):
-    pattern = re.compile(re.escape(str(query).strip()), re.I)
-    records = await db.stock.find({
-        "$or": [
-            {"product": {"$regex": pattern}},
-            {"size": {"$regex": pattern}},
-        ],
-    }, {"_id": 0, "id": 1, "product": 1, "size": 1, "current": 1,
-        "threshold": 1, "minimum": 1, "on_hand": 1, "unit_cost": 1}).sort([
-            ("product", 1), ("size", 1),
-        ]).limit(limit).to_list(length=limit)
-    return [
-        {
-            **record,
-            "current": record.get("current", record.get("on_hand", 0)),
-            "minimum": record.get("threshold", record.get("minimum", 0)),
-        }
-        for record in records
-    ]
+    cleaned = re.sub(r"\s+", " ", str(query).strip()).lower()
+    cleaned = cleaned.replace("×", "x")
+    size_match = re.search(r"\b\d{2,4}\s*[x]\s*\d{2,4}\b", cleaned)
+    size = re.sub(r"\s+", "", size_match.group(0)) if size_match else ""
+    product = cleaned.replace(size_match.group(0), "", 1).strip() if size_match else cleaned
+    product = re.sub(r"\s+", " ", product).strip()
+
+    mongo_terms = [term for term in re.split(r"\s+", product) if len(term) >= 2]
+    if size:
+        mongo_terms.append(size)
+    mongo_terms = mongo_terms[:8]
+    if mongo_terms:
+        candidate_patterns = [{"product": {"$regex": re.compile(re.escape(term), re.I)}} for term in mongo_terms]
+        candidate_patterns.extend(
+            {"size": {"$regex": re.compile(re.escape(term), re.I)}} for term in mongo_terms
+        )
+        mongo_query = {"$or": candidate_patterns}
+    else:
+        mongo_query = {}
+
+    records = await db.stock.find(mongo_query, {
+        "_id": 0, "id": 1, "product": 1, "size": 1, "current": 1,
+        "threshold": 1, "minimum": 1, "on_hand": 1, "unit_cost": 1,
+    }).sort([("product", 1), ("size", 1)]).limit(max(limit * 5, 50)).to_list(length=max(limit * 5, 50))
+
+    def normalized(value):
+        return re.sub(r"[^a-z0-9]", "", str(value or "").lower().replace("×", "x"))
+
+    normalized_size = normalized(size)
+    normalized_product = normalized(product)
+    matches = []
+    for record in records:
+        record_product = normalized(record.get("product"))
+        record_size = normalized(record.get("size"))
+        if size and record_size != normalized_size:
+            continue
+        if normalized_product and normalized_product not in record_product:
+            continue
+        matches.append(
+            {
+                **record,
+                "current": record.get("current", record.get("on_hand", 0)),
+                "minimum": record.get("threshold", record.get("minimum", 0)),
+            }
+        )
+        if len(matches) >= limit:
+            break
+    return matches
 
 def assistant_report_value(value):
     if value is None:

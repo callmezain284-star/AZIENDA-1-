@@ -112,7 +112,7 @@ def test_local_assistant_prepare_returns_authorized_context_and_tools(monkeypatc
                 def sort(self, *_args, **_kwargs):
                     return self
 
-                async def to_list(self, _limit):
+                async def to_list(self, _limit=None, **_kwargs):
                     return []
 
             return Cursor()
@@ -140,6 +140,37 @@ def test_local_assistant_prepare_returns_authorized_context_and_tools(monkeypatc
     assert result["tools"] == server.DATA_TOOLS + server.ACTION_TOOLS
     assert messages.items[0]["role"] == "user"
     assert sessions.items[result["session_id"]]["user_id"] == user["id"]
+
+
+def test_assistant_stock_search_matches_product_and_size_separately(monkeypatch):
+    class Cursor:
+        def sort(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, *_args, **_kwargs):
+            return self
+
+        async def to_list(self, _limit=None, **_kwargs):
+            return [
+                {"id": "1", "product": "Foam Plus", "size": "910x100", "current": 12},
+                {"id": "2", "product": "Foam Plus", "size": "1000x50", "current": 3},
+            ]
+
+    class Stock:
+        def find(self, *_args, **_kwargs):
+            return Cursor()
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(stock=Stock()))
+
+    result = asyncio.run(server.assistant_search_stock("foam plus 910x100", 10))
+
+    assert result == [{
+        "id": "1",
+        "product": "Foam Plus",
+        "size": "910x100",
+        "current": 12,
+        "minimum": 0,
+    }]
 
 
 def test_local_assistant_rejects_tools_outside_allowlist(monkeypatch):

@@ -118,3 +118,50 @@ def test_save_driver_confirmation_is_one_time_and_records_order_snapshot(monkeyp
     with pytest.raises(HTTPException) as duplicate:
         asyncio.run(server.save_order_driver_confirmation("order-1", body, {"id": "user-1"}))
     assert duplicate.value.status_code == 409
+
+
+def test_assistant_order_uses_today_normal_priority_and_underscore_destination(monkeypatch):
+    class Customers:
+        async def find_one(self, *_args, **_kwargs):
+            return {
+                "id": "customer-1",
+                "name": "Acme Ltd",
+                "address": "Customer address",
+                "phone": "123",
+                "email": "acme@example.test",
+            }
+
+    class AssistantActions:
+        record = None
+
+        async def insert_one(self, document):
+            self.record = dict(document)
+
+    actions = AssistantActions()
+    monkeypatch.setattr(
+        server,
+        "db",
+        SimpleNamespace(customers=Customers(), assistant_actions=actions),
+    )
+    monkeypatch.setattr(server, "today_str", lambda: "2026-12-11")
+
+    async def propose():
+        return await server.propose_assistant_action(
+            "create_order",
+            {
+                "customer_name": "Acme Ltd",
+                "destination": "Wrong destination",
+                "priority": "Urgent",
+                "expected_ship_date": "2027-01-01",
+                "items": [{"qty": 2, "category": "Foam", "size": "910x100"}],
+            },
+            "session-1",
+            {"id": "owner-1", "_active_company_id": server.DEFAULT_COMPANY_ID},
+        )
+
+    asyncio.run(propose())
+
+    payload = actions.record["payload"]
+    assert payload["destination"] == "_"
+    assert payload["priority"] == "Normal"
+    assert payload["expected_ship_date"] == "2026-12-11"

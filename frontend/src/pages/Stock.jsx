@@ -145,13 +145,10 @@ export default function Stock() {
     setDownloadingRangeReport(true);
     try {
       const { jsPDF } = await import("jspdf");
-      const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
       drawStockRangeReportPdf(pdf, PRODUCT_RANGE_SECTIONS, {
         blank,
         getQuantity: getRangeReportQuantity,
-        zoneValues: !blank && canViewStockCosts
-          ? { 1: getStockValueTotal(1), 2: getStockValueTotal(2) }
-          : null,
       });
       pdf.save(blank ? "superiqfoam-stock-calculation-sheet.pdf" : "superiqfoam-current-stock.pdf");
       toast.success(blank ? "Stock calculation sheet downloaded" : "Current stock PDF downloaded");
