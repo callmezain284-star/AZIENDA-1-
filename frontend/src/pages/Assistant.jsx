@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, apiError, invalidateGetCache } from "@/lib/api";
+import { API_BASE_URL, api, apiError, invalidateGetCache } from "@/lib/api";
+import { activeAuthToken } from "@/lib/activeAuthToken.mjs";
 import { fmtDate, fmtDateTime, fmtMoney } from "@/lib/format";
 import { Card, Btn, PageHeader } from "@/components/common";
 import { InvoiceDocument } from "@/components/InvoiceDocument";
 import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle, Square } from "lucide-react";
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { downloadAssistantReportPdf } from "@/lib/assistantReportPdf.mjs";
-import { selectAssistantLocalTools } from "@/lib/assistantLocalTools.mjs";
 import {
   detectAssistantFastPath,
   formatAssistantFastPathResult,
@@ -30,62 +30,46 @@ const AGENT_SKILLS = [
 
 const VOICE_PREFERENCES_KEY = "assistant-voice-preferences";
 const DEFAULT_VOICE_PREFERENCES = { voiceURI: "", rate: 0.94, pitch: 1.02, volume: 1 };
-const LOCAL_OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions";
-const LOCAL_OLLAMA_MODEL = "qwen2.5:3b";
 const MAX_LOCAL_TOOL_ROUNDS = 2;
 
-async function streamLocalOllama(messages, tools, onDelta, signal) {
+async function streamBackendAssistant({ message, sessionId, voiceMode, onEvent, signal }) {
+  const token = activeAuthToken(window.localStorage, window.sessionStorage);
   let response;
   try {
-    response = await fetch(LOCAL_OLLAMA_URL, {
+    response = await fetch(`${API_BASE_URL}/assistant/gateway/chat`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       signal,
-      body: JSON.stringify({
-        model: LOCAL_OLLAMA_MODEL,
-        messages,
-        tools,
-        tool_choice: "auto",
-        temperature: 0.2,
-        max_tokens: 256,
-        stream: true,
-        keep_alive: "30m",
-      }),
+      body: JSON.stringify({ message, session_id: sessionId, voice_mode: voiceMode }),
     });
   } catch (error) {
     if (error?.name === "AbortError") throw error;
-    throw new Error("Ollama non è raggiungibile da questo browser. Avvia Ollama e autorizza l’origine di questa app.");
+    throw new Error("Non riesco a raggiungere il backend dell’assistente. Controlla la connessione e riprova.");
   }
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.error?.message || `Ollama ha risposto con errore ${response.status}.`);
+    let message = `Il backend dell’assistente ha risposto con errore ${response.status}.`;
+    try {
+      const body = await response.json();
+      const detail = body.detail || body.error;
+      if (typeof detail === "string") message = detail;
+      else if (Array.isArray(detail)) message = detail.map((item) => item.msg || JSON.stringify(item)).join(" ");
+    } catch {
+      // Keep the HTTP status when the server does not return JSON.
+    }
+    throw new Error(message);
   }
-  if (!response.body) throw new Error("Ollama non ha restituito uno stream di risposta.");
-
-  const toolCalls = new Map();
+  if (!response.body) throw new Error("Il backend non ha restituito lo stream dell’assistente.");
   const processEvent = (event) => {
-    const line = event.split(/\r?\n/).find((part) => part.startsWith("data:"));
-    if (!line) return;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") return;
-    const chunk = JSON.parse(payload);
-    for (const choice of chunk.choices || []) {
-      const delta = choice.delta || {};
-      if (delta.content) onDelta(delta.content);
-      for (const partial of delta.tool_calls || []) {
-        const index = partial.index ?? 0;
-        const call = toolCalls.get(index) || {
-          id: "",
-          type: "function",
-          function: { name: "", arguments: "" },
-        };
-        if (partial.id) call.id = partial.id;
-        if (partial.function?.name) call.function.name += partial.function.name;
-        const args = partial.function?.arguments;
-        if (typeof args === "string") call.function.arguments += args;
-        else if (args !== undefined) call.function.arguments += JSON.stringify(args);
-        toolCalls.set(index, call);
-      }
+    for (const line of event.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload) continue;
+      const data = JSON.parse(payload);
+      if (data.type === "error") throw new Error(data.message || "L’assistente non è disponibile.");
+      onEvent(data);
     }
   };
 
@@ -102,19 +86,6 @@ async function streamLocalOllama(messages, tools, onDelta, signal) {
   }
   buffer += decoder.decode();
   if (buffer.trim()) processEvent(buffer);
-
-  return [...toolCalls.entries()]
-    .sort(([first], [second]) => first - second)
-    .map(([index, call]) => {
-      if (!call.function.name) throw new Error("Ollama ha restituito una chiamata ERP senza nome.");
-      try {
-        call.function.arguments = JSON.parse(call.function.arguments || "{}");
-      } catch {
-        throw new Error("Ollama ha restituito argomenti non validi per uno strumento ERP.");
-      }
-      if (!call.id) call.id = `ollama_call_${index}`;
-      return call;
-    });
 }
 
 function scoreItalianVoice(voice) {
@@ -1042,17 +1013,12 @@ export default function Assistant() {
         prepared = { session_id: fast.session_id, messages: [], tools: [] };
         fastToolResult = fast;
       } else {
-        prepared = await api.post("/assistant/local/prepare", {
-          message: msg,
-          session_id: sid,
-          voice_mode: voice,
-        });
+        prepared = null;
       }
-      setSid(prepared.session_id);
-      preparedSessionId = prepared.session_id;
-      const conversation = prepared.messages;
-      const tools = selectAssistantLocalTools(msg, prepared.tools);
-      let needsFinalResponse = false;
+      if (prepared) {
+        setSid(prepared.session_id);
+        preparedSessionId = prepared.session_id;
+      }
       const applyToolEvent = (event) => {
         if (event.type === "report_ready") {
           downloadAssistantReportPdf(event.report)
@@ -1143,69 +1109,45 @@ export default function Assistant() {
           }
         }
       } else {
-        for (let step = 1; step <= MAX_LOCAL_TOOL_ROUNDS; step += 1) {
-          setAgentStatus({ status: "Analyzing the request", step, maxSteps: MAX_LOCAL_TOOL_ROUNDS });
-          const toolCalls = await streamLocalOllama(conversation, tools, (delta) => {
-            append(delta);
-            assistantReply += delta;
-            spokenReply += delta;
-          }, controller.signal);
-          if (!toolCalls.length) break;
-          if (step === MAX_LOCAL_TOOL_ROUNDS) needsFinalResponse = true;
-          conversation.push({
-            role: "assistant",
-            content: null,
-            tool_calls: toolCalls.map((call) => ({
-              ...call,
-              function: {
-                ...call.function,
-                arguments: JSON.stringify(call.function.arguments),
-              },
-            })),
-          });
-          for (const call of toolCalls) {
-            if (controller.signal.aborted) {
-              throw new DOMException("Generation stopped", "AbortError");
+        await streamBackendAssistant({
+          message: msg,
+          sessionId: sid,
+          voiceMode: voice,
+          signal: controller.signal,
+          onEvent: (event) => {
+            if (event.type === "session") {
+              setSid(event.session_id);
+            } else if (event.type === "agent_status") {
+              setAgentStatus({
+                status: event.status,
+                step: event.step,
+                maxSteps: event.max_steps,
+                ...(event.tool ? { tool: event.tool } : {}),
+                ...(event.done ? { done: true } : {}),
+              });
+            } else if (event.type === "status") {
+              setAgentStatus({
+                status: event.content,
+                step: 1,
+                maxSteps: MAX_LOCAL_TOOL_ROUNDS,
+              });
+            } else if (event.type === "delta") {
+              append(event.content);
+              assistantReply += event.content;
+              spokenReply += event.content;
+            } else if (["report_ready", "invoice_ready", "record_ready", "pending_action"].includes(event.type)) {
+              applyToolEvent(event);
             }
-            const toolName = call.function.name;
-            setAgentStatus({
-              status: "Working through the ERP task",
-              step,
-              maxSteps: MAX_LOCAL_TOOL_ROUNDS,
-              tool: toolName,
-            });
-            const toolResult = await api.post("/assistant/local/tool", {
-              session_id: prepared.session_id,
-              name: toolName,
-              arguments: call.function.arguments,
-            });
-            toolResult.events.forEach(applyToolEvent);
-            conversation.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: JSON.stringify({ result: toolResult.result }),
-            });
-          }
-        }
-      }
-
-      if (needsFinalResponse) {
-        setAgentStatus({
-          status: "Preparing a concise answer",
-          step: MAX_LOCAL_TOOL_ROUNDS,
-          maxSteps: MAX_LOCAL_TOOL_ROUNDS,
+          },
         });
-        await streamLocalOllama(conversation, [], (delta) => {
-          append(delta);
-          assistantReply += delta;
-          spokenReply += delta;
-        }, controller.signal);
       }
 
-      await api.post("/assistant/local/complete", {
-        session_id: prepared.session_id,
-        content: assistantReply,
-      });
+      if (prepared) {
+        await api.post("/assistant/local/complete", {
+          session_id: prepared.session_id,
+          content: assistantReply,
+        });
+      }
       setAgentStatus({ status: "Task complete", step: MAX_LOCAL_TOOL_ROUNDS, maxSteps: MAX_LOCAL_TOOL_ROUNDS, done: true });
       void loadSessions({ showLoading: false });
       if (voice && voiceModeRef.current) {

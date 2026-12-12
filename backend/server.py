@@ -23216,8 +23216,34 @@ async def import_customers(body: ImportIn, user=Depends(get_current_user)):
     return {"customers_created": created, "customers_reused": reused, "opening_balances_created": ob_created, "opening_balances_skipped": ob_skipped}
 
 # ---------------- AI Business Assistant ----------------
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+AI_GATEWAY_MODEL = "@cf/zai-org/glm-4.7-flash"
+AI_GATEWAY_TOOL_NAMES = frozenset({
+    "search_customers",
+    "search_invoices",
+    "search_orders",
+    "search_stock",
+})
+
+
+class AssistantGatewayError(RuntimeError):
+    pass
+
+
+def _assistant_gateway_config():
+    url = os.getenv("AI_GATEWAY_URL", "").strip()
+    secret = os.getenv("AI_GATEWAY_SECRET", "").strip()
+    if (
+        not url
+        or not secret
+        or url.casefold() == "placeholder"
+        or secret.casefold() == "placeholder"
+    ):
+        raise AssistantGatewayError(
+            "L’assistente AI non è configurato: imposta AI_GATEWAY_URL e AI_GATEWAY_SECRET nei Secrets del backend."
+        )
+    if not url.startswith("https://"):
+        raise AssistantGatewayError("AI_GATEWAY_URL deve usare HTTPS.")
+    return url, secret
 
 
 async def _ollama_stream_events(response):
@@ -23270,22 +23296,79 @@ async def _ollama_stream_events(response):
         yield {"type": "tool_calls", "tool_calls": completed_calls}
 
 
-async def _ollama_chat_stream(messages):
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=5.0)) as client:
-        async with client.stream(
-            "POST",
-            f"{OLLAMA_BASE_URL}/v1/chat/completions",
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": messages,
-                "tools": DATA_TOOLS + ACTION_TOOLS,
-                "tool_choice": "auto",
-                "stream": True,
-            },
-        ) as response:
-            response.raise_for_status()
-            async for event in _ollama_stream_events(response):
-                yield event
+async def _assistant_gateway_chat_stream(messages):
+    url, secret = _assistant_gateway_config()
+    gateway_tools = [
+        tool for tool in DATA_TOOLS
+        if tool["function"]["name"] in AI_GATEWAY_TOOL_NAMES
+    ]
+    system_message = next(
+        (message for message in messages if message.get("role") == "system"),
+        {"role": "system", "content": ""},
+    )
+    gateway_messages = [{"role": "system", "content": system_message.get("content") or ""}]
+    gateway_messages.extend(
+        message for message in messages
+        if message is not system_message
+    )
+    gateway_messages = [gateway_messages[0], *gateway_messages[1:][-29:]]
+    for message in gateway_messages:
+        content = message.get("content")
+        if not isinstance(content, str):
+            message["content"] = ""
+        if len(message["content"]) > 16000:
+            raise AssistantGatewayError(
+                "La richiesta o i risultati ERP sono troppo lunghi per l’assistente. Prova con una ricerca più specifica."
+            )
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(180.0, connect=5.0),
+        ) as client:
+            async with client.stream(
+                "POST",
+                url,
+                headers={
+                    "Authorization": f"Bearer {secret}",
+                    "User-Agent": "superiqfoam-erp-assistant/1.0",
+                },
+                json={
+                    "model": AI_GATEWAY_MODEL,
+                    "messages": gateway_messages,
+                    "tools": gateway_tools,
+                    "tool_choice": "auto",
+                    "stream": True,
+                },
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    if response.status_code == 401:
+                        raise AssistantGatewayError(
+                            "Il Worker Cloudflare ha rifiutato la configurazione. Verifica il secret del gateway nei Secrets del backend."
+                        )
+                    if response.status_code == 503:
+                        raise AssistantGatewayError(
+                            "Il Worker Cloudflare non è configurato o la modalità gratuita è disattivata."
+                        )
+                    if response.status_code in {402, 429}:
+                        raise AssistantGatewayError(
+                            "La quota gratuita Cloudflare è temporaneamente esaurita. Nessun servizio a pagamento è stato usato."
+                        )
+                    raise AssistantGatewayError(
+                        f"Il Worker Cloudflare non è disponibile (HTTP {response.status_code})."
+                    )
+                async for event in _ollama_stream_events(response):
+                    yield event
+    except AssistantGatewayError:
+        raise
+    except httpx.TimeoutException as error:
+        raise AssistantGatewayError(
+            "Il Worker Cloudflare non ha risposto in tempo. Riprova tra poco."
+        ) from error
+    except httpx.RequestError as error:
+        raise AssistantGatewayError(
+            "Non è possibile raggiungere il Worker Cloudflare. Verifica la connessione del backend."
+        ) from error
 
 DATA_TOOLS = [{
     "type": "function",
@@ -25017,12 +25100,17 @@ async def assistant_cancel_action(action_id: str, user=Depends(get_current_user)
         raise HTTPException(404, "Pending action not found")
     return {"ok": True}
 
+@api.post("/assistant/gateway/chat")
 @api.post("/assistant/chat")
 async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     require_global_owner(user)
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
+    try:
+        _assistant_gateway_config()
+    except AssistantGatewayError as error:
+        raise HTTPException(503, str(error)) from error
     sid = body.session_id
     if sid and not await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}):
         raise HTTPException(404, "Conversation not found")
@@ -25043,7 +25131,7 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         try:
             for step in range(1, 13):
                 pending = []
-                async for event in _ollama_chat_stream(messages):
+                async for event in _assistant_gateway_chat_stream(messages):
                     if event["type"] == "delta":
                         parts.append(event["content"])
                         yield f"data: {json.dumps({'type': 'delta', 'content': event['content']})}\n\n"
@@ -25099,9 +25187,11 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
                         "tool_call_id": tool_call_id,
                         "content": json.dumps({"result": res}, default=str),
                     })
+        except AssistantGatewayError as error:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(error)})}\n\n"
         except Exception as e:
             logging.exception("assistant error")
-            yield f"data: {json.dumps({'type': 'error', 'message': 'The AI assistant is unavailable right now. ' + str(e)[:160]})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'message': 'L’assistente non è disponibile al momento. Riprova tra poco.'})}\n\n"
         answer = "".join(parts)
         if answer:
             await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "assistant", "content": answer, "created_at": now_iso()})
