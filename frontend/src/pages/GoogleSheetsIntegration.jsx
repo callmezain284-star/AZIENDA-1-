@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, FileSpreadsheet, RefreshCw, Save } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  ArrowLeftRight,
+  ArrowUpFromLine,
+  CheckCircle2,
+  CircleAlert,
+  CircleCheck,
+  FileSpreadsheet,
+  Link2,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { Badge, Btn, Card, Input, PageHeader } from "@/components/common";
@@ -97,6 +110,10 @@ export default function GoogleSheetsIntegration() {
       const connected = await api.put("/settings/google-sheets/connection", { spreadsheet_id: spreadsheetId.trim() });
       setStatus(connected);
       setSpreadsheetId(connected.spreadsheet_id);
+      setSelectedSheets(connected.worksheets || {});
+      setPreview(null);
+      setApproved([]);
+      setSyncAllAfterApproval(false);
       const [tabs, runs] = await Promise.all([
         api.getUncached("/settings/google-sheets/worksheets"),
         api.getUncached("/settings/google-sheets/history"),
@@ -116,6 +133,7 @@ export default function GoogleSheetsIntegration() {
     try {
       const result = await api.put("/settings/google-sheets/worksheets", { worksheets: selectedSheets });
       setSelectedSheets(result.worksheets);
+      setStatus((current) => current ? { ...current, worksheets: result.worksheets } : current);
       toast.success("Worksheet selections saved");
     } catch (error) {
       toast.error(apiError(error));
@@ -197,6 +215,15 @@ export default function GoogleSheetsIntegration() {
   const historyUsers = useMemo(() => [...new Map(
     history.filter((entry) => entry.user_id).map((entry) => [entry.user_id, entry.user_name || entry.user_id]),
   )], [history]);
+  const mappedWorksheetCount = CATEGORIES.filter(([key]) => selectedSheets[key]).length;
+  const mappingsChanged = CATEGORIES.some(([key]) =>
+    (selectedSheets[key] || "") !== (status?.worksheets?.[key] || "")
+  );
+  const setupSteps = [
+    { label: "Server access", complete: Boolean(status?.configured), detail: status?.configured ? "Service account ready" : "Admin setup required" },
+    { label: "Spreadsheet", complete: Boolean(status?.connected), detail: status?.connected ? status.spreadsheet_title || "Connected" : "Connect a workbook" },
+    { label: "Worksheet mapping", complete: mappedWorksheetCount > 0, detail: `${mappedWorksheetCount} of ${CATEGORIES.length} mapped` },
+  ];
 
   if (loading) {
     return <p className="text-sm text-slate-500" role="status">Loading Google Sheets integration...</p>;
@@ -204,110 +231,215 @@ export default function GoogleSheetsIntegration() {
 
   return (
     <div className="space-y-5" data-testid="google-sheets-integration">
-      <PageHeader title="GOOGLE SHEETS INTEGRATION" subtitle="Controlled, auditable synchronization. MongoDB remains the source of truth." />
+      <PageHeader
+        title="Google Sheets"
+        subtitle="Manage workbook connections, field mappings and audited data transfers."
+      >
+        <Btn type="button" variant="outline" onClick={refresh} disabled={Boolean(busy)}>
+          <RefreshCw size={16} className={busy === "refresh" ? "animate-spin" : ""} />
+          Refresh status
+        </Btn>
+      </PageHeader>
 
-      <Card className="p-5 space-y-4">
-        <div className="flex items-start gap-3">
-          <FileSpreadsheet className="mt-1 text-primary" size={20} />
+      <section className="overflow-hidden rounded-xl border border-slate-800 bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-white shadow-sm">
+        <div className="flex flex-col gap-6 p-5 sm:p-7 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-4">
+            <div className="rounded-xl border border-white/15 bg-white/10 p-3 text-emerald-300">
+              <FileSpreadsheet size={26} />
+            </div>
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-200">Data connection</p>
+              <h2 className="mt-1 text-xl font-bold sm:text-2xl">
+                {status?.spreadsheet_title || "Connect your spreadsheet"}
+              </h2>
+              <p className="mt-2 max-w-2xl text-sm text-slate-300">
+                Preview every import before approval. ERP data remains the source of truth, and each transfer is recorded in the audit history.
+              </p>
+            </div>
+          </div>
+          <Badge cls={status?.connected
+            ? "shrink-0 border-emerald-300/30 bg-emerald-300/10 px-3 py-1.5 text-emerald-200"
+            : status?.connection_error
+              ? "shrink-0 border-red-300/30 bg-red-300/10 px-3 py-1.5 text-red-200"
+              : "shrink-0 border-white/20 bg-white/10 px-3 py-1.5 text-slate-200"}
+          >
+            <span className={`mr-2 inline-block h-2 w-2 rounded-full ${status?.connected ? "bg-emerald-300" : status?.connection_error ? "bg-red-300" : "bg-slate-400"}`} />
+            {status?.connected ? "Connected" : status?.connection_error ? "Needs attention" : "Not connected"}
+          </Badge>
+        </div>
+        <div className="grid border-t border-white/10 bg-black/10 sm:grid-cols-3">
+          {setupSteps.map((step, index) => {
+            const StepIcon = step.complete ? CircleCheck : CircleAlert;
+            return (
+              <div key={step.label} className={`flex items-center gap-3 px-5 py-3.5 ${index > 0 ? "border-t border-white/10 sm:border-l sm:border-t-0" : ""}`}>
+                <StepIcon size={18} className={step.complete ? "shrink-0 text-emerald-300" : "shrink-0 text-amber-300"} />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-white">{step.label}</p>
+                  <p className="truncate text-xs text-slate-400">{step.detail}</p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      <Card className="overflow-hidden">
+        <div className="flex items-start gap-3 border-b border-border/70 bg-slate-50/70 p-5">
+          <div className="rounded-lg bg-blue-50 p-2 text-blue-700"><Link2 size={19} /></div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="font-bold text-slate-800">Google Sheets connection</h2>
-              <Badge cls={status?.connected ? "bg-emerald-50 text-emerald-800 border-emerald-200" : status?.connection_error ? "bg-red-50 text-red-800 border-red-200" : "bg-slate-100 text-slate-600 border-slate-200"}>
-                {status?.connected ? "Connected" : status?.connection_error ? "Connection error" : "Not connected"}
+              <h2 className="font-bold text-slate-800">Workbook connection</h2>
+              <Badge cls={status?.configured
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-amber-200 bg-amber-50 text-amber-800"}
+              >
+                {status?.configured ? "Server access ready" : "Admin setup required"}
               </Badge>
             </div>
             <p className="mt-1 text-sm text-slate-500">
-              Connect a spreadsheet shared with the server-configured service account. Credentials are never entered in this page.
+              Paste a Google Sheets URL or ID. Service-account credentials stay on the server and are never entered here.
             </p>
             {status?.service_account_email && (
-              <p className="mt-1 text-xs text-slate-500">
-                Share the workbook with <span className="font-mono text-slate-700">{status.service_account_email}</span>.
+              <p className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-white px-2.5 py-1.5 text-xs text-slate-600 ring-1 ring-slate-200">
+                <ShieldCheck size={14} className="text-emerald-700" />
+                Share the workbook with <span className="font-mono font-semibold text-slate-800">{status.service_account_email}</span>
               </p>
             )}
-            {status?.spreadsheet_title && <p className="mt-2 text-sm font-medium text-slate-700">{status.spreadsheet_title}</p>}
           </div>
         </div>
-        {!status?.configured && (
-          <div className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="alert">
-            <AlertTriangle size={18} className="shrink-0" />
-            <p>Google Sheets service account credentials are not configured on the server. Ask the administrator to configure <code>GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON</code> as a protected secret.</p>
-          </div>
-        )}
-        {status?.connection_error && status?.configured && (
-          <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800" role="alert">
-            {status.connection_error}
-          </div>
-        )}
-        <form onSubmit={connect} className="flex flex-wrap items-end gap-3">
-          <div className="min-w-[280px] flex-1">
-            <Input label="Spreadsheet ID or URL" value={spreadsheetId} onChange={(event) => setSpreadsheetId(event.target.value)} placeholder="Paste the Google Sheets URL or ID" required />
-          </div>
-          <Btn type="submit" disabled={!status?.configured || busy === "connect"}>
-            <CheckCircle2 size={16} /> {busy === "connect" ? "Connecting..." : "Connect Google Sheets"}
-          </Btn>
-          <Btn type="button" variant="outline" onClick={refresh} disabled={Boolean(busy)}>
-            <RefreshCw size={16} /> Refresh
-          </Btn>
-        </form>
+        <div className="space-y-4 p-5">
+          {!status?.configured && (
+            <div className="flex gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" role="alert">
+              <AlertTriangle size={18} className="mt-0.5 shrink-0" />
+              <div>
+                <p className="font-semibold">Google Sheets access is not configured</p>
+                <p className="mt-1">Ask the hosting administrator to add <code className="rounded bg-amber-100 px-1">GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON</code> as a protected server secret.</p>
+              </div>
+            </div>
+          )}
+          {status?.connection_error && status?.configured && (
+            <div className="flex gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+              <CircleAlert size={18} className="mt-0.5 shrink-0" />
+              <p>{status.connection_error}</p>
+            </div>
+          )}
+          <form onSubmit={connect} className="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <div className="min-w-0 flex-1">
+              <Input
+                label="Spreadsheet URL or ID"
+                value={spreadsheetId}
+                onChange={(event) => setSpreadsheetId(event.target.value)}
+                placeholder="https://docs.google.com/spreadsheets/d/..."
+                autoComplete="url"
+                required
+              />
+            </div>
+            <Btn type="submit" disabled={!status?.configured || Boolean(busy) || !spreadsheetId.trim()} data-testid="connect-google-sheets">
+              <CheckCircle2 size={16} />
+              {busy === "connect" ? "Connecting..." : status?.connected ? "Update connection" : "Connect workbook"}
+            </Btn>
+          </form>
+        </div>
       </Card>
 
-      <Card className="p-5 space-y-4">
-        <div>
-          <h2 className="font-bold text-slate-800">Worksheet selection</h2>
-          <p className="mt-1 text-sm text-slate-500">Each worksheet needs a header row using the ERP field names. Rows are matched by stable ID; unknown columns are not imported.</p>
+      <Card className="p-5 space-y-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="rounded-lg bg-violet-50 p-2 text-violet-700"><FileSpreadsheet size={19} /></div>
+            <div>
+              <h2 className="font-bold text-slate-800">Worksheet mapping</h2>
+              <p className="mt-1 max-w-3xl text-sm text-slate-500">
+                Match each ERP data group to a worksheet. Header names must match ERP fields; stable IDs are used to match records.
+              </p>
+            </div>
+          </div>
+          <Badge cls={mappedWorksheetCount
+            ? "shrink-0 border-blue-200 bg-blue-50 text-blue-800"
+            : "shrink-0 border-slate-200 bg-slate-100 text-slate-600"}
+          >
+            {mappedWorksheetCount} / {CATEGORIES.length} mapped
+          </Badge>
         </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {CATEGORIES.map(([key, label]) => (
-            <label key={key} className="text-xs font-semibold text-slate-600">
-              {label}
+            <label key={key} className="rounded-lg border border-border/80 bg-white p-3 text-xs font-semibold text-slate-600 transition-colors focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-primary/10">
+              <span className="flex items-center justify-between gap-2">
+                {label}
+                {selectedSheets[key] && <CircleCheck size={15} className="text-emerald-600" aria-label="Mapped" />}
+              </span>
               <select
                 value={selectedSheets[key] || ""}
                 onChange={(event) => setSelectedSheets((current) => ({ ...current, [key]: event.target.value }))}
-                disabled={!status?.connected}
+                disabled={!status?.connected || Boolean(busy)}
                 data-testid={`google-sheets-tab-${key}`}
-                className="mt-1.5 w-full rounded-lg border border-input bg-white px-3 py-2.5 text-sm font-normal text-slate-700 outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
+                className="mt-2 w-full rounded-md border border-input bg-slate-50 px-3 py-2.5 text-sm font-normal text-slate-700 outline-none focus:border-primary focus:ring-2 focus:ring-primary/15 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <option value="">Select worksheet</option>
+                <option value="">Not mapped</option>
                 {worksheets.map((sheet) => <option key={sheet.id} value={sheet.title}>{sheet.title}</option>)}
               </select>
             </label>
           ))}
         </div>
-        <div className="flex justify-end">
-          <Btn onClick={saveWorksheets} disabled={!status?.connected || busy === "worksheets"} data-testid="save-google-sheets-worksheets">
-            <Save size={16} /> {busy === "worksheets" ? "Saving..." : "Save worksheet selections"}
+        <div className="flex flex-col gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-xs text-slate-500">Unmapped categories are skipped. Unknown worksheet columns are never imported.</p>
+          <Btn onClick={saveWorksheets} disabled={!status?.connected || Boolean(busy) || !mappingsChanged} data-testid="save-google-sheets-worksheets">
+            {mappingsChanged ? <Save size={16} /> : <CheckCircle2 size={16} />}
+            {busy === "worksheets" ? "Saving mappings..." : mappingsChanged ? "Save mappings" : "Mappings saved"}
           </Btn>
         </div>
       </Card>
 
-      <Card className="p-5 space-y-4">
+      <section className="space-y-3">
         <div>
-          <h2 className="font-bold text-slate-800">Accounting and stock synchronization</h2>
-          <p className="mt-1 text-sm text-slate-500">
-            Every import begins with a preview. Customer and expense imports use stable IDs; draft invoices/GRVs use ERP workflows, payments require an existing invoice, and stock quantity adjustments become auditable movements.
-          </p>
+          <h2 className="font-bold text-slate-800">Data transfers</h2>
+          <p className="mt-1 text-sm text-slate-500">Imports always start with a review. Exports send ERP data to the selected workbook.</p>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <Btn variant="outline" onClick={() => beginPreview("accounting")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-import-accounting">
-            {busy === "preview:accounting" ? "Reading..." : "Import Accounting"}
-          </Btn>
-          <Btn variant="outline" onClick={() => exportData("accounting")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-export-accounting">
-            {busy === "export:accounting" ? "Exporting..." : "Export Accounting"}
-          </Btn>
-          <Btn variant="outline" onClick={() => beginPreview("stock")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-import-stock">
-            {busy === "preview:stock" ? "Reading..." : "Import Stock"}
-          </Btn>
-          <Btn variant="outline" onClick={() => exportData("stock")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-export-stock">
-            {busy === "export:stock" ? "Exporting..." : "Export Stock"}
-          </Btn>
-          <Btn onClick={() => beginPreview("all", true)} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-sync-all">
-            {busy === "preview:all" ? "Preparing preview..." : "SYNC ALL"}
-          </Btn>
+        <div className="grid gap-4 lg:grid-cols-3">
+          <Card className="flex flex-col gap-4 p-5">
+            <div className="flex items-start gap-3">
+              <div className="rounded-lg bg-blue-50 p-2 text-blue-700"><ArrowLeftRight size={19} /></div>
+              <div><h3 className="font-bold text-slate-800">Accounting</h3><p className="mt-1 text-xs text-slate-500">Customers, invoices, payments and expenses.</p></div>
+            </div>
+            <div className="mt-auto flex flex-wrap gap-2">
+              <Btn variant="outline" onClick={() => beginPreview("accounting")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-import-accounting">
+                <ArrowDownToLine size={15} /> {busy === "preview:accounting" ? "Preparing..." : "Import"}
+              </Btn>
+              <Btn variant="outline" onClick={() => exportData("accounting")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-export-accounting">
+                <ArrowUpFromLine size={15} /> {busy === "export:accounting" ? "Exporting..." : "Export"}
+              </Btn>
+            </div>
+          </Card>
+          <Card className="flex flex-col gap-4 p-5">
+            <div className="flex items-start gap-3">
+              <div className="rounded-lg bg-emerald-50 p-2 text-emerald-700"><ArrowLeftRight size={19} /></div>
+              <div><h3 className="font-bold text-slate-800">Stock</h3><p className="mt-1 text-xs text-slate-500">Products and quantities, with auditable stock movements.</p></div>
+            </div>
+            <div className="mt-auto flex flex-wrap gap-2">
+              <Btn variant="outline" onClick={() => beginPreview("stock")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-import-stock">
+                <ArrowDownToLine size={15} /> {busy === "preview:stock" ? "Preparing..." : "Import"}
+              </Btn>
+              <Btn variant="outline" onClick={() => exportData("stock")} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-export-stock">
+                <ArrowUpFromLine size={15} /> {busy === "export:stock" ? "Exporting..." : "Export"}
+              </Btn>
+            </div>
+          </Card>
+          <Card className="flex flex-col gap-4 border-primary/20 bg-primary/[0.03] p-5">
+            <div className="flex items-start gap-3">
+              <div className="rounded-lg bg-primary/10 p-2 text-primary"><RefreshCw size={19} /></div>
+              <div><h3 className="font-bold text-slate-800">Full sync</h3><p className="mt-1 text-xs text-slate-500">Review all import changes before applying them, then export.</p></div>
+            </div>
+            <div className="mt-auto">
+              <Btn onClick={() => beginPreview("all", true)} disabled={!status?.connected || Boolean(busy)} data-testid="google-sheets-sync-all">
+                {busy === "preview:all" ? "Preparing review..." : "Review full sync"}
+              </Btn>
+            </div>
+          </Card>
         </div>
-        <p className="text-xs text-slate-500">
-          Financial balances are never overwritten as standalone values. Importing stock changes quantities only after per-record approval; unit costs and selling prices are excluded.
+        <p className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+          <ShieldCheck size={15} className="mt-0.5 shrink-0 text-emerald-700" />
+          Imports do not overwrite standalone financial balances. Stock quantity changes require per-record approval; unit costs and selling prices are excluded.
         </p>
-      </Card>
+      </section>
 
       {preview && (
         <Card className="space-y-4 overflow-hidden" data-testid="google-sheets-preview">

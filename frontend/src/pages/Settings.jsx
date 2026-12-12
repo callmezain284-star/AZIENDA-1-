@@ -21,7 +21,7 @@ const TABS = [
   { k: "profiles", l: "Credentials", icon: KeyRound },
   { k: "print-templates", l: "Print Templates", icon: Printer },
   { k: "backups", l: "Backups", icon: Database },
-  { k: "google-sheets", l: "GOOGLE SHEETS INTEGRATION", icon: FileSpreadsheet },
+  { k: "google-sheets", l: "Google Sheets", icon: FileSpreadsheet },
 ];
 
 function AccessTab({ users, companies, loading, currentUserId, isPrimaryOwner, onRoleChange, onStatusChange, onRemove, onCreate, onMakeOwner }) {
