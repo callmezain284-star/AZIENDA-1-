@@ -2,6 +2,8 @@ import asyncio
 from datetime import date
 from types import SimpleNamespace
 
+import pytest
+
 import server
 
 
@@ -69,6 +71,135 @@ async def async_return_none(*_args, **_kwargs):
     return None
 
 
+def test_assistant_payment_requires_exact_invoice_and_confirms_through_erp(monkeypatch):
+    class Cursor:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def limit(self, _limit):
+            return self
+
+        async def to_list(self, *, length):
+            return self.rows[:length]
+
+    class Invoices:
+        def find(self, query, *_args, **_kwargs):
+            assert query["number"]["$options"] == "i"
+            return Cursor([{
+                "id": "invoice-1",
+                "number": "INV-001",
+                "customer_name": "ABC Furniture",
+                "document_type": "invoice",
+                "status": "issued",
+                "items": [{"qty": 1, "unit_price": 5000}],
+                "amount_paid": 1000,
+            }])
+
+    actions = AssistantActions()
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_actions=actions,
+        invoices=Invoices(),
+    ))
+    monkeypatch.setattr(
+        server,
+        "listall",
+        lambda *_args, **_kwargs: async_return_payments([
+            {"invoice_id": "invoice-1", "amount": 1000},
+        ]),
+    )
+    confirmed = []
+
+    async def record_payment(invoice_id, body, user):
+        confirmed.append((invoice_id, body, user))
+        return {
+            "id": "payment-1",
+            "invoice_id": invoice_id,
+            "invoice_number": "INV-001",
+            "amount": body.amount,
+            "method": body.method,
+        }
+
+    async def no_audit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "record_payment", record_payment)
+    monkeypatch.setattr(server, "log_audit", no_audit)
+    user = {
+        "id": "owner-1",
+        "email": "owner@example.test",
+        "role": "owner",
+        "_active_company_id": server.DEFAULT_COMPANY_ID,
+    }
+
+    async def execute():
+        proposal = await server.propose_assistant_action(
+            "record_payment",
+            {"invoice_number": "INV-001", "amount": 4000, "method": "EFT"},
+            "session-1",
+            user,
+        )
+        result = await server.assistant_confirm_action(proposal["action_id"], user)
+        return proposal, result
+
+    proposal, result = asyncio.run(execute())
+
+    assert "ABC Furniture" in proposal["summary"]
+    assert "outstanding before ZAR 4000.00, after ZAR 0.00" in proposal["summary"]
+    assert confirmed[0][0] == "invoice-1"
+    assert confirmed[0][1].amount == 4000
+    assert confirmed[0][1].method == "EFT"
+    assert confirmed[0][1].idempotency_key == f"assistant-{actions.record['id']}"
+    assert result["result"]["id"] == "payment-1"
+
+
+async def async_return_payments(records):
+    return records
+
+
+def test_assistant_payment_proposal_rejects_amount_above_outstanding(monkeypatch):
+    class Cursor:
+        def limit(self, _limit):
+            return self
+
+        async def to_list(self, *, length):
+            return [{
+                "id": "invoice-1",
+                "number": "INV-001",
+                "customer_name": "ABC Furniture",
+                "document_type": "invoice",
+                "status": "issued",
+                "items": [{"qty": 1, "unit_price": 5000}],
+                "amount_paid": 1000,
+            }][:length]
+
+    class Invoices:
+        def find(self, *_args, **_kwargs):
+            return Cursor()
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(invoices=Invoices()))
+    monkeypatch.setattr(
+        server,
+        "listall",
+        lambda *_args, **_kwargs: async_return_payments([
+            {"invoice_id": "invoice-1", "amount": 1000},
+        ]),
+    )
+
+    async def propose():
+        return await server.propose_assistant_action(
+            "record_payment",
+            {"invoice_number": "INV-001", "amount": 4000.01},
+            "session-1",
+            {"id": "owner-1", "role": "owner"},
+        )
+
+    with pytest.raises(server.HTTPException) as error:
+        asyncio.run(propose())
+
+    assert error.value.status_code == 400
+    assert "exceeds the current outstanding balance" in error.value.detail
+
+
 def test_assistant_parses_streamed_ollama_text_and_tool_call():
     class FakeResponse:
         async def aiter_lines(self):
@@ -126,6 +257,11 @@ def test_local_assistant_prepare_returns_authorized_context_and_tools(monkeypatc
         server, "db", SimpleNamespace(assistant_sessions=sessions, assistant_messages=messages),
     )
     monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+
+    async def no_active_reminders(_user):
+        return []
+
+    monkeypatch.setattr(server, "get_active_assistant_temporary_reminders", no_active_reminders)
 
     user = {"id": "owner-1"}
 

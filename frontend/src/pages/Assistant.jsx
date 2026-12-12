@@ -10,9 +10,17 @@ import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle, Squa
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { downloadAssistantReportPdf } from "@/lib/assistantReportPdf.mjs";
 import {
+  classifyAssistantInvoiceConfirmation,
   detectAssistantLanguage,
+  getAssistantInvoiceDraftChangedFields,
   isAssistantInvoiceDraftRequest,
 } from "@/lib/assistantInvoiceDraft.mjs";
+import {
+  getAssistantOrderDraftReadiness,
+  isAssistantOrderDraftRequest,
+  isAssistantOrderSubmitRequest,
+  normalizeAssistantOrderCategory,
+} from "@/lib/assistantOrderDraft.mjs";
 import {
   detectAssistantFastPath,
   formatAssistantFastPathResult,
@@ -43,6 +51,55 @@ const VOICE_CONFIRMATION_PROMPTS = {
   it: { pending: "Azione pronta. Dì conferma oppure annulla.", confirmed: "Confermato.", cancelled: "Azione annullata." },
   en: { pending: "Action ready. Say confirm or cancel.", confirmed: "Confirmed.", cancelled: "Action cancelled." },
   ur: { pending: "عمل تیار ہے۔ تصدیق یا منسوخ کہیں۔", confirmed: "تصدیق ہو گئی۔", cancelled: "عمل منسوخ کر دیا گیا۔" },
+};
+const INVOICE_DRAFT_PROMPTS = {
+  it: {
+    missing: (fields) => `Per completare la fattura mi servono ancora: ${fields.join(", ")}.`,
+    review: "La bozza è pronta. Controlla la fattura mostrata; dì conferma per inviarla, oppure dimmi cosa correggere.",
+    submitting: "Invio la fattura.",
+    additional: "Per completare l'invio serve un'ulteriore scelta nel modulo della fattura.",
+    blocked: "Non posso inviare la fattura così com'è. Controlla i campi evidenziati e riprova.",
+    cancelled: "Va bene, non invio la fattura. Puoi correggere i dati.",
+    submitted: (number) => `Fattura inviata${number ? `, numero ${number}` : ""}.`,
+  },
+  en: {
+    missing: () => "I still need the customer, the preparer's name, at least one complete product and its quantity, and a valid price if no catalog price is available.",
+    review: "The draft is ready. Review the invoice shown; say confirm to submit it, or tell me what to change.",
+    submitting: "Submitting the invoice.",
+    additional: "One more choice is needed in the invoice form to complete submission.",
+    blocked: "I can't submit this invoice yet. Review the highlighted fields and try again.",
+    cancelled: "I won't submit the invoice. You can edit its details.",
+    submitted: (number) => `Invoice submitted${number ? `, number ${number}` : ""}.`,
+  },
+  ur: {
+    missing: "انوائس مکمل کرنے کے لیے گاہک، تیار کرنے والے کا نام، کم از کم ایک مکمل پروڈکٹ اور مقدار، اور جہاں فہرست میں قیمت نہ ہو درست قیمت درکار ہے۔",
+    review: "انوائس تیار ہے۔ دکھائی گئی انوائس دیکھیں؛ بھیجنے کے لیے تصدیق کہیں، یا تبدیلی بتائیں۔",
+    submitting: "انوائس بھیجی جا رہی ہے۔",
+    additional: "انوائس بھیجنے کے لیے فارم میں ایک اور انتخاب درکار ہے۔",
+    blocked: "ابھی انوائس نہیں بھیجی جا سکتی۔ نمایاں معلومات درست کریں۔",
+    cancelled: "انوائس نہیں بھیجی جائے گی۔ آپ تفصیلات درست کر سکتے ہیں۔",
+    submitted: (number) => `انوائس بھیج دی گئی${number ? `، نمبر ${number}` : ""}۔`,
+  },
+};
+const ORDER_DRAFT_PROMPTS = {
+  it: {
+    missing: (fields) => `Per completare l'ordine mi servono ancora: ${fields.join(", ")}. Completa i dati, poi premi Submit ordine nella preview.`,
+    updated: "Bozza ordine aggiornata. Puoi continuare ad aggiungere o correggere i dati; quando hai finito, controlla la preview e premi Submit ordine.",
+    review: "Controlla cliente, prodotti e quantità nella preview; premi Submit ordine per creare l'ordine oppure Cancel per annullarlo.",
+    noChange: "Non ho riconosciuto nuovi dati per l'ordine. Ripeti il prodotto, la categoria o la quantità; se la bozza è completa, premi Submit ordine nella preview.",
+  },
+  en: {
+    missing: (fields) => `I still need ${fields.join(", ")} to complete the order. Complete the details, then press Submit order in the preview.`,
+    updated: "Order draft updated. You can keep adding or correcting details; review the preview and press Submit order when you're done.",
+    review: "Review the customer, products, and quantities in the preview; press Submit order to create it or Cancel to discard it.",
+    noChange: "I didn't recognize new order details. Repeat the product, category, or quantity; if the draft is complete, press Submit order in the preview.",
+  },
+  ur: {
+    missing: (fields) => `آرڈر مکمل کرنے کے لیے ابھی یہ معلومات درکار ہیں: ${fields.join(", ")}۔ مکمل ہونے پر preview میں Submit order دبائیں۔`,
+    updated: "آرڈر کا مسودہ اپ ڈیٹ ہو گیا ہے۔ مزید تفصیلات شامل یا درست کریں؛ preview دیکھ کر Submit order دبائیں۔",
+    review: "preview میں گاہک، مصنوعات اور مقدار دیکھیں؛ آرڈر بنانے کے لیے Submit order یا منسوخ کرنے کے لیے Cancel دبائیں۔",
+    noChange: "آرڈر کی نئی تفصیل سمجھ نہیں آئی۔ پروڈکٹ، کیٹیگری یا مقدار دوبارہ بتائیں؛ مسودہ مکمل ہو تو preview میں Submit order دبائیں۔",
+  },
 };
 const DEFAULT_VOICE_PREFERENCES = { voiceURI: "", recognitionLanguage: "it-IT", rate: 0.94, pitch: 1.02, volume: 1 };
 const MAX_LOCAL_TOOL_ROUNDS = 2;
@@ -236,6 +293,30 @@ function AssistantContent({ content }) {
   return <div className="space-y-0.5">{blocks}</div>;
 }
 
+function assistantReplyBody(content) {
+  return String(content || "").replace(/^\s*sir\b[.,:;!?-]?\s*/i, "").trimStart();
+}
+
+function AssistantReplyContent({ content, delayBody = false }) {
+  const [bodyVisible, setBodyVisible] = useState(!delayBody);
+  useEffect(() => {
+    if (!delayBody) {
+      setBodyVisible(true);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setBodyVisible(true), 500);
+    return () => window.clearTimeout(timer);
+  }, [delayBody]);
+
+  const body = assistantReplyBody(content);
+  return (
+    <span>
+      <span>Sir.</span>
+      {bodyVisible && body ? <>{" "}<AssistantContent content={body} /></> : null}
+    </span>
+  );
+}
+
 function Bubble({ m, idx, onConfirmAction, onCancelAction }) {
   const mine = m.role === "user";
   return (
@@ -244,9 +325,9 @@ function Bubble({ m, idx, onConfirmAction, onCancelAction }) {
         {mine
           ? <span className="whitespace-pre-wrap">{m.content}</span>
           : m.content
-            ? <AssistantContent content={m.content} />
+            ? <AssistantReplyContent content={m.content} delayBody={m.withSirDelay} />
             : <span className="inline-flex gap-1 text-slate-400"><span className="animate-pulse">Thinking</span>…</span>}
-        {m.pendingAction && (
+        {m.pendingAction && !m.pendingAction.orderDraft && (
           <div className="mt-3 border-t border-slate-200 pt-3 whitespace-normal">
             {m.pendingAction.rationale && (
               <p className="mb-2 text-xs text-slate-600">
@@ -583,6 +664,47 @@ function ErpRecordPreview({ result }) {
   if (!result?.record) return null;
   const { resource, record } = result;
   if (resource === "invoice") return <InvoicePreview invoice={record} />;
+  if (resource === "price_list") {
+    const prices = record.prices || [];
+    return (
+      <article className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-cyan-100 bg-white text-slate-900 shadow-2xl" data-testid="assistant-voice-price-list">
+        <header className="border-b border-slate-200 px-5 py-4">
+          <p className="text-xs font-bold uppercase tracking-[0.18em] text-cyan-700">ERP price list</p>
+          <h3 className="mt-1 text-xl font-bold">Zone 1 and Zone 2</h3>
+        </header>
+        <div className="grid min-h-0 flex-1 gap-4 overflow-auto p-4 xl:grid-cols-2">
+          {[1, 2].map((zone) => {
+            const rows = prices
+              .filter((item) => Number(item.zone) === zone)
+              .sort((first, second) =>
+                String(first.category).localeCompare(String(second.category))
+                || String(first.size).localeCompare(String(second.size), undefined, { numeric: true })
+              );
+            return (
+              <section key={zone} className="min-w-0">
+                <h4 className="mb-2 font-semibold">Zone {zone}</h4>
+                <table className="w-full border-collapse text-left text-sm">
+                  <thead><tr className="border-b border-slate-200 text-xs uppercase text-slate-500">
+                    <th className="py-2 pr-2">Category</th><th className="px-2 py-2">Size</th><th className="py-2 pl-2 text-right">Price</th>
+                  </tr></thead>
+                  <tbody>{rows.map((item, index) => (
+                    <tr key={`${item.category}-${item.size}-${index}`} className="border-b border-slate-100">
+                      <td className="py-2 pr-2 font-medium">{item.category || "—"}</td>
+                      <td className="px-2 py-2">{item.size || "—"}</td>
+                      <td className="py-2 pl-2 text-right tabular-nums">
+                        {item.price == null || item.confirmed === false ? "Not configured" : fmtMoney(item.price)}
+                      </td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+                {!rows.length && <p className="py-3 text-sm text-slate-500">No configured prices.</p>}
+              </section>
+            );
+          })}
+        </div>
+      </article>
+    );
+  }
   if (["expenses_today", "invoices_today", "payments_today", "latest_payment", "today_financial_records"].includes(resource)) {
     return <DailyRecordsPreview result={result} />;
   }
@@ -656,6 +778,81 @@ function ErpRecordPreview({ result }) {
   );
 }
 
+function OrderDraftPreview({
+  draft,
+  missing,
+  processing,
+  submitting,
+  stage,
+  onSubmit,
+  onCancelDraft,
+}) {
+  const items = draft?.items || [];
+  return (
+    <div className="space-y-3 rounded-xl border border-cyan-100 bg-white p-4 text-slate-800" data-testid="assistant-order-draft-preview">
+      <header>
+        <h2 className="font-bold">Bozza ordine</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          {processing
+            ? "Sto interpretando i dati..."
+            : stage === "ready" && !missing.length
+              ? "Controlla cliente, prodotti e quantità; Submit ordine crea l'ordine e Cancel annulla la bozza."
+              : "Completa cliente, prodotto/misura, categoria e quantità; l'ordine viene creato solo dopo la tua conferma."}
+        </p>
+      </header>
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Cliente</p>
+        <p className="mt-1 text-sm">{draft?.customer_name || "Da specificare"}</p>
+      </div>
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Prodotti</p>
+        {items.length ? (
+          <ul className="mt-1 space-y-1 text-sm">
+            {items.map((item, index) => (
+              <li key={`${item.category}-${item.size}-${index}`}>
+                {Number(item.qty) > 0 ? `${item.qty} x ` : "Quantità da specificare — "}
+                {[item.category, item.size].filter(Boolean).join(" ") || "Prodotto da specificare"}
+              </li>
+            ))}
+          </ul>
+        ) : <p className="mt-1 text-sm text-slate-500">Da specificare</p>}
+      </div>
+      {draft?.notes && (
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Note</p>
+          <p className="mt-1 text-sm">{draft.notes}</p>
+        </div>
+      )}
+      {!!missing.length && (
+        <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
+          Mancano: {missing.join(", ")}.
+        </p>
+      )}
+      <div className="flex gap-2">
+        <Btn
+          type="button"
+          onClick={onSubmit}
+          disabled={processing || submitting || !!missing.length}
+          className="flex-1"
+          data-testid="assistant-order-submit-btn"
+        >
+          {submitting ? "Invio ordine..." : "Submit ordine"}
+        </Btn>
+        <Btn
+          type="button"
+          variant="outline"
+          onClick={onCancelDraft}
+          disabled={processing || submitting}
+          className="flex-1"
+          data-testid="assistant-order-cancel-btn"
+        >
+          Cancel
+        </Btn>
+      </div>
+    </div>
+  );
+}
+
 export default function Assistant() {
   const [sessionsRequest, setSessionsRequest] = useState({ items: [], loading: true, error: "" });
   const [sid, setSid] = useState(null);
@@ -672,6 +869,16 @@ export default function Assistant() {
   const [invoiceDraftProcessing, setInvoiceDraftProcessing] = useState(false);
   const [invoiceDraftCommand, setInvoiceDraftCommand] = useState(null);
   const [invoiceDraftSnapshot, setInvoiceDraftSnapshot] = useState(null);
+  const [invoiceDraftReady, setInvoiceDraftReady] = useState(false);
+  const [invoiceDraftMissing, setInvoiceDraftMissing] = useState([]);
+  const [invoiceDraftStage, setInvoiceDraftStage] = useState("closed");
+  const [invoiceDraftSubmitRequest, setInvoiceDraftSubmitRequest] = useState(0);
+  const [orderDraftOpen, setOrderDraftOpen] = useState(false);
+  const [orderDraftProcessing, setOrderDraftProcessing] = useState(false);
+  const [orderDraftSubmitting, setOrderDraftSubmitting] = useState(false);
+  const [orderDraftSnapshot, setOrderDraftSnapshot] = useState(null);
+  const [orderDraftMissing, setOrderDraftMissing] = useState([]);
+  const [orderDraftStage, setOrderDraftStage] = useState("closed");
   const [speechVoices, setSpeechVoices] = useState([]);
   const [voicePreferences, setVoicePreferences] = useState(DEFAULT_VOICE_PREFERENCES);
   const [voicePreferencesLoaded, setVoicePreferencesLoaded] = useState(false);
@@ -684,6 +891,9 @@ export default function Assistant() {
   const cancelActionRef = useRef(null);
   const voiceModeRef = useRef(false);
   const voiceSpeakingRef = useRef(false);
+  const speechGenerationRef = useRef(0);
+  const voiceTranscriptBufferRef = useRef("");
+  const voiceTranscriptTimerRef = useRef(null);
   const busyRef = useRef(false);
   const voiceErrorRef = useRef("");
   const responseLanguageRef = useRef("it");
@@ -691,14 +901,36 @@ export default function Assistant() {
   const generationAbortRef = useRef(null);
   const invoiceDraftAbortRef = useRef(null);
   const invoiceDraftSnapshotRef = useRef(null);
+  const orderDraftAbortRef = useRef(null);
+  const orderDraftSnapshotRef = useRef(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const updateInvoiceDraftSnapshot = useCallback((draft) => {
     const snapshot = draft ? { ...draft, items: (draft.items || []).map((item) => ({ ...item })) } : null;
+    if (JSON.stringify(snapshot) !== JSON.stringify(invoiceDraftSnapshotRef.current)) {
+      setInvoiceDraftStage((current) => current === "review" ? "ready" : current);
+    }
     invoiceDraftSnapshotRef.current = snapshot;
     setInvoiceDraftSnapshot(snapshot);
   }, []);
-
+  const handleInvoiceDraftReadinessChange = useCallback(({ ready, missing }) => {
+    setInvoiceDraftMissing(missing);
+    if (!ready) return;
+    setInvoiceDraftReady(true);
+    setInvoiceDraftStage((current) => current === "collecting" ? "ready" : current);
+  }, []);
+  const updateOrderDraftSnapshot = useCallback((draft) => {
+    const snapshot = draft
+      ? { ...draft, items: (draft.items || []).map((item) => ({ ...item })) }
+      : null;
+    orderDraftSnapshotRef.current = snapshot;
+    setOrderDraftSnapshot(snapshot);
+  }, []);
+  const requestInvoiceDraftSubmission = useCallback(() => {
+    setInvoiceDraftStage("submitting");
+    setVoiceStatus("thinking");
+    setInvoiceDraftSubmitRequest((revision) => revision + 1);
+  }, []);
   const loadSessions = ({ showLoading = true } = {}) => loadListRequest({
     request: () => api.get("/assistant/sessions"),
     setState: setSessionsRequest,
@@ -831,8 +1063,20 @@ export default function Assistant() {
         .map((result) => result[0].transcript)
         .join(" ")
         .trim();
-      if (voiceSpeakingRef.current) return;
-      if (finalTranscript) handleVoiceTranscriptRef.current?.(finalTranscript);
+      if (busyRef.current || voiceSpeakingRef.current || !finalTranscript) return;
+      voiceTranscriptBufferRef.current = [
+        voiceTranscriptBufferRef.current,
+        finalTranscript,
+      ].filter(Boolean).join(" ");
+      window.clearTimeout(voiceTranscriptTimerRef.current);
+      voiceTranscriptTimerRef.current = window.setTimeout(() => {
+        const transcript = voiceTranscriptBufferRef.current.trim();
+        voiceTranscriptBufferRef.current = "";
+        voiceTranscriptTimerRef.current = null;
+        if (transcript && voiceModeRef.current && !busyRef.current) {
+          void handleVoiceTranscriptRef.current?.(transcript);
+        }
+      }, 1500);
     };
     recognition.onend = () => {
       if (disposed || !voiceModeRef.current || busyRef.current || voiceSpeakingRef.current || voiceErrorRef.current) return;
@@ -843,6 +1087,9 @@ export default function Assistant() {
     return () => {
       disposed = true;
       window.clearTimeout(restartTimer);
+      window.clearTimeout(voiceTranscriptTimerRef.current);
+      voiceTranscriptTimerRef.current = null;
+      voiceTranscriptBufferRef.current = "";
       recognition.onresult = null;
       recognition.onend = null;
       recognition.onerror = null;
@@ -869,6 +1116,7 @@ export default function Assistant() {
       .replace(/\s+/g, " ")
       .trim();
     if (!cleanText || !voiceModeRef.current) return Promise.resolve();
+    const body = assistantReplyBody(cleanText);
     if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
       const message = "La sintesi vocale non è supportata da questo browser.";
       setVoiceError(message);
@@ -877,6 +1125,7 @@ export default function Assistant() {
       return Promise.resolve();
     }
 
+    const speechRequest = ++speechGenerationRef.current;
     voiceSpeakingRef.current = true;
     setVoiceSpeaking(true);
     setVoiceStatus("speaking");
@@ -885,7 +1134,7 @@ export default function Assistant() {
       const finish = () => {
         if (finished) return;
         finished = true;
-        if (voiceSpeakingRef.current) {
+        if (speechGenerationRef.current === speechRequest && voiceSpeakingRef.current) {
           voiceSpeakingRef.current = false;
           setVoiceSpeaking(false);
           setVoiceStatus("ready");
@@ -899,23 +1148,37 @@ export default function Assistant() {
           toast.error("Impossibile mettere in pausa il microfono durante la risposta.");
         }
       }
-      const utterance = new SpeechSynthesisUtterance(cleanText);
       const responseLanguage = VOICE_LANGUAGES[responseLanguageRef.current] || VOICE_LANGUAGES.en;
-      utterance.lang = responseLanguage.tag;
       const selectedVoice = speechVoices.find((option) =>
         option.voiceURI === voicePreferences.voiceURI
         && String(option.lang || "").toLowerCase().startsWith(responseLanguage.prefix)
       );
       const voice = selectedVoice || preferredSpeechVoice(speechVoices, responseLanguage.tag);
-      if (voice) utterance.voice = voice;
-      utterance.rate = voicePreferences.rate;
-      utterance.pitch = voicePreferences.pitch;
-      utterance.volume = voicePreferences.volume;
-      utterance.onend = finish;
-      utterance.onerror = finish;
+      const createUtterance = (content) => {
+        const utterance = new SpeechSynthesisUtterance(content);
+        utterance.lang = responseLanguage.tag;
+        if (voice) utterance.voice = voice;
+        utterance.rate = voicePreferences.rate;
+        utterance.pitch = voicePreferences.pitch;
+        utterance.volume = voicePreferences.volume;
+        return utterance;
+      };
+      const speakAnswer = () => {
+        if (speechGenerationRef.current !== speechRequest || !voiceModeRef.current || !body) {
+          finish();
+          return;
+        }
+        const answer = createUtterance(body);
+        answer.onend = finish;
+        answer.onerror = finish;
+        window.speechSynthesis.speak(answer);
+      };
+      const sir = createUtterance("Sir.");
+      sir.onend = () => window.setTimeout(speakAnswer, 500);
+      sir.onerror = finish;
       try {
         window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utterance);
+        window.speechSynthesis.speak(sir);
       } catch (error) {
         setVoiceError("Impossibile riprodurre la risposta vocale.");
         voiceErrorRef.current = "speech-failed";
@@ -923,6 +1186,32 @@ export default function Assistant() {
         finish();
       }
     });
+  };
+
+  const handleInvoiceDraftSubmitState = useCallback((state) => {
+    if (state === "additional_confirmation") {
+      setInvoiceDraftStage("additional_confirmation");
+      if (voiceModeRef.current) {
+        const prompts = INVOICE_DRAFT_PROMPTS[responseLanguageRef.current] || INVOICE_DRAFT_PROMPTS.en;
+        void speakText(prompts.additional);
+      }
+    }
+    if (state === "blocked") {
+      setInvoiceDraftStage("ready");
+      if (voiceModeRef.current) {
+        const prompts = INVOICE_DRAFT_PROMPTS[responseLanguageRef.current] || INVOICE_DRAFT_PROMPTS.en;
+        void speakText(prompts.blocked);
+      }
+    }
+  }, [speakText]);
+
+  const handleInvoiceDraftSubmitted = async (invoice) => {
+    setVoiceRecord({ resource: "invoice", record: invoice });
+    closeInvoiceDraft();
+    if (voiceModeRef.current) {
+      const prompts = INVOICE_DRAFT_PROMPTS[responseLanguageRef.current] || INVOICE_DRAFT_PROMPTS.en;
+      await speakText(prompts.submitted(invoice.number));
+    }
   };
 
   const interruptSpeech = () => {
@@ -940,8 +1229,129 @@ export default function Assistant() {
     invoiceDraftAbortRef.current?.abort();
     setInvoiceDraftProcessing(false);
     setInvoiceDraftOpen(false);
+    setInvoiceDraftReady(false);
+    setInvoiceDraftMissing([]);
+    setInvoiceDraftStage("closed");
+    setInvoiceDraftSubmitRequest(0);
     setInvoiceDraftCommand(null);
     updateInvoiceDraftSnapshot(null);
+  };
+  const closeOrderDraft = () => {
+    orderDraftAbortRef.current?.abort();
+    setOrderDraftProcessing(false);
+    setOrderDraftSubmitting(false);
+    setOrderDraftOpen(false);
+    setOrderDraftMissing([]);
+    setOrderDraftStage("closed");
+    updateOrderDraftSnapshot(null);
+  };
+  const createOrderFromDraft = async (sessionId, draft) => {
+    const proposed = await api.post("/assistant/local/tool", {
+      session_id: sessionId,
+      name: "create_order",
+      arguments: {
+        customer_name: draft.customer_name,
+        items: draft.items.map((item) => ({
+          category: normalizeAssistantOrderCategory(item.category),
+          size: item.size,
+          qty: Number(item.qty),
+        })),
+        notes: draft.notes || "",
+      },
+    });
+    const pendingAction = proposed.events.find((event) => event.type === "pending_action");
+    if (!pendingAction) {
+      throw new Error(typeof proposed.result === "string"
+        ? proposed.result
+        : "Non è stato possibile preparare l'ordine.");
+    }
+    try {
+      return await api.post(`/assistant/actions/${pendingAction.action_id}/confirm`);
+    } catch (error) {
+      try {
+        await api.post(`/assistant/actions/${pendingAction.action_id}/cancel`);
+      } catch (cancelError) {
+        toast.error(`La proposta d'ordine potrebbe essere ancora in attesa: ${apiError(cancelError)}`);
+      }
+      throw error;
+    }
+  };
+  const handleSubmitOrderDraft = async () => {
+    if (busyRef.current || orderDraftSubmitting) return;
+    const draft = orderDraftSnapshotRef.current;
+    const readiness = getAssistantOrderDraftReadiness({
+      customerName: draft?.customer_name,
+      items: draft?.items || [],
+    });
+    setOrderDraftMissing(readiness.missing);
+    if (!readiness.ready) return;
+    if (!sid) {
+      toast.error("La conversazione dell'ordine non è pronta. Invia di nuovo un dato dell'ordine e riprova.");
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    setOrderDraftSubmitting(true);
+    setOrderDraftStage("submitting");
+    if (voiceModeRef.current) setVoiceStatus("thinking");
+    let preparedSessionId = null;
+    let userMessage = "";
+    let assistantMessage = "";
+    try {
+      const prepared = await api.post("/assistant/local/prepare", {
+        message: "Submit order",
+        session_id: sid,
+        voice_mode: voiceModeRef.current,
+      });
+      setSid(prepared.session_id);
+      preparedSessionId = prepared.session_id;
+      userMessage = "Submit order";
+      const result = await createOrderFromDraft(prepared.session_id, draft);
+      const reference = result.result?.reference;
+      assistantMessage = `Ordine creato${reference ? ` (${reference})` : ""}: ${result.summary}`;
+      setMessages((items) => [
+        ...items,
+        { role: "user", content: userMessage },
+        { role: "assistant", content: assistantMessage, withSirDelay: true },
+      ]);
+      closeOrderDraft();
+      toast.success(assistantMessage);
+      try {
+        await api.post("/assistant/local/complete", {
+          session_id: prepared.session_id,
+          content: assistantMessage,
+        });
+        void loadSessions({ showLoading: false });
+      } catch (error) {
+        toast.error(`Ordine creato, ma la conversazione non è stata salvata: ${apiError(error)}`);
+      }
+      if (voiceModeRef.current) await speakText(assistantMessage);
+    } catch (error) {
+      toast.error(apiError(error));
+      if (preparedSessionId) {
+        assistantMessage = `Non sono riuscito a creare l'ordine: ${apiError(error)}`;
+        setMessages((items) => [
+          ...items,
+          ...(userMessage ? [{ role: "user", content: userMessage }] : []),
+          { role: "assistant", content: assistantMessage, withSirDelay: true },
+        ]);
+        try {
+          await api.post("/assistant/local/complete", {
+            session_id: preparedSessionId,
+            content: assistantMessage,
+          });
+        } catch (saveError) {
+          toast.error(`Esito dell'ordine non salvato nella conversazione: ${apiError(saveError)}`);
+        }
+      }
+      if (voiceModeRef.current && assistantMessage) await speakText(assistantMessage);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+      setOrderDraftSubmitting(false);
+      setOrderDraftStage((current) => current === "submitting" ? "ready" : current);
+      if (voiceModeRef.current) setVoiceStatus("ready");
+    }
   };
   const openVoiceMode = () => {
     voiceErrorRef.current = "";
@@ -955,6 +1365,7 @@ export default function Assistant() {
   const closeVoiceMode = () => {
     voiceModeRef.current = false;
     voiceSpeakingRef.current = false;
+    speechGenerationRef.current += 1;
     voiceErrorRef.current = "";
     try {
       recognitionRef.current?.stop();
@@ -978,9 +1389,13 @@ export default function Assistant() {
   const confirmAction = async (actionId, speakResult = false) => {
     try {
       const result = await api.post(`/assistant/actions/${actionId}/confirm`);
+      const orderDraftAction = messagesRef.current.some(
+        (message) => message.pendingAction?.actionId === actionId && message.pendingAction?.orderDraft,
+      );
       setMessages((items) => items.map((message) => message.pendingAction?.actionId === actionId
         ? { ...message, content: `${message.content}\n\nConfirmed: ${result.summary}`, pendingAction: null }
         : message));
+      if (orderDraftAction) closeOrderDraft();
       toast.success("ERP action confirmed");
       await loadSessions({ showLoading: false });
       if (speakResult) {
@@ -995,9 +1410,13 @@ export default function Assistant() {
   const cancelAction = async (actionId, speakResult = false) => {
     try {
       await api.post(`/assistant/actions/${actionId}/cancel`);
+      const orderDraftAction = messagesRef.current.some(
+        (message) => message.pendingAction?.actionId === actionId && message.pendingAction?.orderDraft,
+      );
       setMessages((items) => items.map((message) => message.pendingAction?.actionId === actionId
         ? { ...message, content: `${message.content}\n\nCancelled.`, pendingAction: null }
         : message));
+      if (orderDraftAction) setOrderDraftStage("ready");
       toast.success("ERP action cancelled");
       if (speakResult) {
         const language = VOICE_CONFIRMATION_PROMPTS[responseLanguageRef.current] || VOICE_CONFIRMATION_PROMPTS.en;
@@ -1026,13 +1445,138 @@ export default function Assistant() {
     if (!msg || busyRef.current) return;
     const language = detectAssistantLanguage(msg);
     responseLanguageRef.current = language;
+    const pendingOrderAction = orderDraftStage === "proposed"
+      ? [...messagesRef.current].reverse().find((message) => message.pendingAction?.orderDraft)?.pendingAction
+      : null;
+    if (pendingOrderAction) {
+      const normalized = msg.toLocaleLowerCase("it-IT")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[.,!?;:]/g, "")
+        .trim()
+        .replace(/\s+/g, " ");
+      const approve = new Set(["si", "conferma", "confermo", "approva", "approvo", "procedi", "esegui", "yes", "confirm", "approve", "go ahead", "submit", "submit order", "invia ordine", "salva ordine", "manda ordine", "conferma ordine", "confirm order"]);
+      const cancel = new Set(["no", "annulla", "annullo", "cancella", "rifiuta", "cancel", "stop", "non confermo", "annulla ordine", "cancel order"]);
+      if (approve.has(normalized) || cancel.has(normalized)) {
+        setInput("");
+        setMessages((items) => [...items, { role: "user", content: msg }]);
+        if (approve.has(normalized)) await confirmAction(pendingOrderAction.actionId, voice);
+        else await cancelAction(pendingOrderAction.actionId, voice);
+        return;
+      }
+      await cancelAction(pendingOrderAction.actionId);
+    }
+    const invoiceConfirmation = invoiceDraftOpen
+      ? classifyAssistantInvoiceConfirmation(msg)
+      : null;
+    if (invoiceConfirmation) {
+      setInput("");
+      const prompts = INVOICE_DRAFT_PROMPTS[language] || INVOICE_DRAFT_PROMPTS.en;
+      const announce = async (content) => {
+        setMessages((items) => [
+          ...items,
+          { role: "user", content: msg },
+          { role: "assistant", content, withSirDelay: true },
+        ]);
+        if (voice) await speakText(content);
+      };
+
+      if (invoiceConfirmation === "review") {
+        if (invoiceDraftStage === "collecting" || !invoiceDraftReady || invoiceDraftMissing.length) {
+          const message = invoiceDraftMissing.length
+            ? prompts.missing(invoiceDraftMissing)
+            : "Sto ancora completando i dati della fattura. Riprova tra poco.";
+          await announce(message);
+          return;
+        }
+        if (invoiceDraftStage === "additional_confirmation") {
+          await announce(prompts.additional);
+          return;
+        }
+        if (invoiceDraftStage === "submitting") return;
+        setInvoiceDraftStage("review");
+        await announce(prompts.review);
+        return;
+      }
+
+      if (invoiceConfirmation === "confirm") {
+        if (invoiceDraftStage === "collecting" || !invoiceDraftReady || invoiceDraftMissing.length) {
+          const message = language === "ur"
+            ? prompts.missing
+            : invoiceDraftMissing.length
+              ? prompts.missing(invoiceDraftMissing)
+              : "Sto ancora completando i dati della fattura. Riprova tra poco.";
+          await announce(message);
+          return;
+        }
+        if (invoiceDraftStage === "ready") {
+          setInvoiceDraftStage("review");
+          await announce(prompts.review);
+          return;
+        }
+        if (invoiceDraftStage === "review") {
+          setInvoiceDraftStage("submitting");
+          setVoiceStatus("thinking");
+          await announce(prompts.submitting);
+          setInvoiceDraftSubmitRequest((revision) => revision + 1);
+          return;
+        }
+        if (invoiceDraftStage === "additional_confirmation") {
+          await announce(prompts.additional);
+          return;
+        }
+        return;
+      }
+
+      if (invoiceDraftStage === "review") {
+        setInvoiceDraftStage("ready");
+        await announce(prompts.cancelled);
+      } else if (invoiceDraftStage === "additional_confirmation") {
+        await announce(prompts.additional);
+      } else if (invoiceDraftStage !== "submitting") {
+        closeInvoiceDraft();
+        await announce(prompts.cancelled);
+      }
+      return;
+    }
+
+    if (invoiceDraftOpen && invoiceDraftStage === "submitting") return;
+    if (invoiceDraftOpen && invoiceDraftStage === "additional_confirmation") {
+      setInput("");
+      const prompts = INVOICE_DRAFT_PROMPTS[language] || INVOICE_DRAFT_PROMPTS.en;
+      const message = prompts.additional;
+      setMessages((items) => [
+        ...items,
+        { role: "user", content: msg },
+        { role: "assistant", content: message, withSirDelay: true },
+      ]);
+      if (voice) await speakText(message);
+      return;
+    }
+
+    if (invoiceDraftOpen && invoiceDraftStage === "review") {
+      setInvoiceDraftStage("ready");
+    }
     const createsInvoiceDraft = isAssistantInvoiceDraftRequest(msg);
     const invoiceDraftFlow = invoiceDraftOpen || createsInvoiceDraft;
+    const createsOrderDraft = !invoiceDraftFlow && isAssistantOrderDraftRequest(msg);
+    const orderDraftFlow = !invoiceDraftFlow && (orderDraftOpen || createsOrderDraft);
     if (createsInvoiceDraft) {
+      if (orderDraftOpen) closeOrderDraft();
       setInvoiceDraftOpen(true);
+      setInvoiceDraftReady(false);
+      setInvoiceDraftMissing([]);
+      setInvoiceDraftStage("collecting");
+      setInvoiceDraftSubmitRequest(0);
       setInvoiceDraftSnapshot(null);
       invoiceDraftSnapshotRef.current = null;
       setInvoiceDraftCommand(null);
+    }
+    if (createsOrderDraft) {
+      setOrderDraftOpen(true);
+      setOrderDraftMissing([]);
+      setOrderDraftStage("collecting");
+      updateOrderDraftSnapshot({ customer_name: "", notes: "", items: [] });
     }
     const requestId = sendGenerationRef.current + 1;
     const controller = new AbortController();
@@ -1044,33 +1588,44 @@ export default function Assistant() {
       setVoiceStatus("thinking");
       setVoiceRecord(null);
     }
-    setMessages((m) => [...m, { role: "user", content: msg }, { role: "assistant", content: "" }]);
+    setMessages((m) => [
+      ...m,
+      { role: "user", content: msg },
+      { role: "assistant", content: "", withSirDelay: true },
+    ]);
     const append = (t) => setMessages((m) => { const c = [...m]; c[c.length - 1] = { ...c[c.length - 1], content: c[c.length - 1].content + t }; return c; });
     let spokenReply = "";
     let pendingActionSummary = "";
     let preparedSessionId = null;
     let assistantReply = "";
     let invoiceDraftRequest = null;
+    let invoiceDraftBaseline = null;
+    let orderDraftRequest = null;
+    let orderDraftBaseline = null;
     try {
       invalidateGetCache();
-      const fastPath = createsInvoiceDraft ? null : detectAssistantFastPath(msg);
+      const fastPath = invoiceDraftFlow || orderDraftFlow ? null : detectAssistantFastPath(msg);
       if (invoiceDraftFlow && !fastPath) {
         const draftController = new AbortController();
         invoiceDraftAbortRef.current = draftController;
         const currentDraft = invoiceDraftSnapshotRef.current || {};
         const draftForExtraction = {
           customer_name: currentDraft.customer_name || null,
+          made_by: currentDraft.made_by || null,
           zone: currentDraft.zone === 1 || currentDraft.zone === 2 ? currentDraft.zone : null,
+          destination: currentDraft.destination || null,
           notes: currentDraft.notes || null,
           items: (currentDraft.items || [])
             .filter((item) => (item.category && item.size) || item.description)
-            .map(({ category, size, description, qty }) => ({
+            .map(({ category, size, description, qty, unit_price }) => ({
               category: category || null,
               size: size || null,
               description: description || null,
               qty: Number(qty) > 0 ? Number(qty) : null,
+              unit_price: Number(unit_price) > 0 ? Number(unit_price) : null,
             })),
         };
+        invoiceDraftBaseline = draftForExtraction;
         setInvoiceDraftProcessing(true);
         invoiceDraftRequest = api.postUncached(
           "/assistant/gateway/invoice-draft",
@@ -1081,20 +1636,57 @@ export default function Assistant() {
             if (Object.keys(update || {}).length) {
               setInvoiceDraftCommand({ revision: requestId, update });
             }
+            return update;
           })
           .catch((error) => {
             if (error?.name !== "CanceledError" && error?.code !== "ERR_CANCELED") {
               toast.error(`Non sono riuscito ad aggiornare la bozza invoice: ${apiError(error)}`);
             }
+            throw error;
           })
           .finally(() => {
             if (invoiceDraftAbortRef.current === draftController) invoiceDraftAbortRef.current = null;
             setInvoiceDraftProcessing(false);
           });
       }
+      if (orderDraftFlow && !fastPath) {
+        const draftController = new AbortController();
+        orderDraftAbortRef.current = draftController;
+        const currentDraft = orderDraftSnapshotRef.current || {};
+        orderDraftBaseline = {
+          customer_name: currentDraft.customer_name || null,
+          notes: currentDraft.notes || null,
+          items: (currentDraft.items || []).map(({ category, size, qty }) => ({
+            category: category || null,
+            size: size || null,
+            qty: Number(qty) > 0 ? Number(qty) : null,
+          })),
+        };
+        setOrderDraftProcessing(true);
+        orderDraftRequest = api.postUncached(
+          "/assistant/gateway/order-draft",
+          { message: msg, current_draft: orderDraftBaseline, language },
+          { signal: draftController.signal },
+        )
+          .finally(() => {
+            if (orderDraftAbortRef.current === draftController) orderDraftAbortRef.current = null;
+            setOrderDraftProcessing(false);
+          });
+      }
       let prepared;
       let fastToolResult;
-      if (fastPath) {
+      if (invoiceDraftFlow || orderDraftFlow) {
+        setAgentStatus({
+          status: invoiceDraftFlow ? "Updating invoice draft" : "Updating order draft",
+          step: 1,
+          maxSteps: 1,
+        });
+        prepared = await api.post("/assistant/local/prepare", {
+          message: msg,
+          session_id: sid,
+          voice_mode: voice,
+        });
+      } else if (fastPath) {
         setAgentStatus({ status: "Fast ERP lookup", step: 1, maxSteps: 1 });
         const toolName = fastPath.tool || ({
           create_expense: "create_expense",
@@ -1122,7 +1714,7 @@ export default function Assistant() {
         setSid(prepared.session_id);
         preparedSessionId = prepared.session_id;
       }
-      const applyToolEvent = (event) => {
+      const applyToolEvent = (event, isOrderDraft = false) => {
         if (event.type === "report_ready") {
           downloadAssistantReportPdf(event.report)
             .then(() => toast.success(`PDF downloaded: ${event.report.title}`))
@@ -1136,11 +1728,19 @@ export default function Assistant() {
           setMessages((items) => {
             const result = [...items];
             const last = result.length - 1;
-            const pendingAction = { actionId: event.action_id, rationale: event.rationale };
+            const pendingAction = {
+              actionId: event.action_id,
+              rationale: event.rationale,
+              ...(isOrderDraft ? { orderDraft: true } : {}),
+            };
+            const content = isOrderDraft
+              ? `${event.summary}\n${(ORDER_DRAFT_PROMPTS[language] || ORDER_DRAFT_PROMPTS.en).review}`
+              : `ERP action ready for confirmation:\n${event.summary}`;
             const message = {
               role: "assistant",
-              content: `ERP action ready for confirmation:\n${event.summary}`,
+              content,
               pendingAction,
+              withSirDelay: true,
             };
             if (last >= 0 && result[last]?.role === "assistant") result[last] = message;
             else result.push(message);
@@ -1149,7 +1749,72 @@ export default function Assistant() {
         }
       };
 
-      if (fastPath) {
+      if (orderDraftFlow) {
+        const update = await orderDraftRequest;
+        const nextDraft = {
+          customer_name: typeof update?.customer_name === "string"
+            ? update.customer_name
+            : orderDraftBaseline.customer_name || "",
+          notes: typeof update?.notes === "string"
+            ? update.notes
+            : orderDraftBaseline.notes || "",
+          items: Array.isArray(update?.items)
+            ? update.items.map((item) => ({
+              category: normalizeAssistantOrderCategory(item.category || ""),
+              size: item.size || "",
+              qty: Number(item.qty) > 0 ? Number(item.qty) : "",
+            }))
+            : (orderDraftBaseline.items || []).map((item) => ({
+              category: normalizeAssistantOrderCategory(item.category || ""),
+              size: item.size || "",
+              qty: Number(item.qty) > 0 ? Number(item.qty) : "",
+            })),
+        };
+        updateOrderDraftSnapshot(nextDraft);
+        const readiness = getAssistantOrderDraftReadiness({
+          customerName: nextDraft.customer_name,
+          items: nextDraft.items,
+        });
+        setOrderDraftMissing(readiness.missing);
+        const prompts = ORDER_DRAFT_PROMPTS[language] || ORDER_DRAFT_PROMPTS.en;
+        const itemSummary = nextDraft.items
+          .map((item) => `${Number(item.qty) > 0 ? `${item.qty} x ` : ""}${[item.category, item.size].filter(Boolean).join(" ")}`)
+          .filter(Boolean)
+          .join("; ");
+        const details = [
+          nextDraft.customer_name ? `cliente ${nextDraft.customer_name}` : "",
+          itemSummary ? `prodotti ${itemSummary}` : "",
+        ].filter(Boolean).join("; ");
+        if (!readiness.ready) {
+          setOrderDraftStage("collecting");
+          assistantReply = `${details ? `Bozza ordine: ${details}. ` : ""}${prompts.missing(readiness.missing)}`;
+          spokenReply = assistantReply;
+          append(assistantReply);
+        } else if (!isAssistantOrderSubmitRequest(msg)) {
+          setOrderDraftStage("ready");
+          const recognizedChanges = Object.keys(update || {}).length > 0;
+          assistantReply = recognizedChanges
+            ? `${details ? `Bozza ordine: ${details}. ` : ""}${prompts.updated}`
+            : prompts.noChange;
+          spokenReply = assistantReply;
+          append(assistantReply);
+        } else {
+          setOrderDraftStage("ready");
+          assistantReply = prompts.review;
+          spokenReply = assistantReply;
+          append(assistantReply);
+        }
+      } else if (invoiceDraftFlow) {
+        const update = await invoiceDraftRequest;
+        const changedFields = getAssistantInvoiceDraftChangedFields(invoiceDraftBaseline, update);
+        assistantReply = changedFields.length
+          ? `Ho inserito nella bozza i dati riconosciuti: ${changedFields.join(", ")}. Controlla il modulo e dimmi cosa correggere; non invierò la fattura senza la tua conferma.`
+          : createsInvoiceDraft
+            ? "Ho aperto la bozza della fattura. Dimmi cliente, preparatore e almeno un prodotto con misura e quantità; puoi indicare tutto insieme. Se avevi già fornito qualche dato, ripeti solo quello che non vedi nel modulo. Non invierò la fattura senza la tua conferma."
+            : "Non ho riconosciuto nuovi dati in questa frase. Non invierò la fattura; ripeti solo il dato che vuoi aggiungere o correggere.";
+        spokenReply = assistantReply;
+        append(assistantReply);
+      } else if (fastPath) {
         if (fastPath.type === "greeting") {
           assistantReply = /^(hi|hello|hey)\b/i.test(msg.trim()) ? "Hello." : "Ciao.";
           spokenReply = assistantReply;
@@ -1205,9 +1870,14 @@ export default function Assistant() {
             assistantReply = `ERP action ready for confirmation:\n${pendingAction.summary}`;
             spokenReply = `Azione pronta per la conferma: ${pendingAction.summary}.`;
           } else if (!assistantReply) {
+            if (fastPath.type === "price_list") {
+              setVoiceRecord({ resource: "price_list", record: toolResult.result });
+            }
             assistantReply = formatAssistantFastPathResult(fastPath, toolResult.result)
               || String(toolResult.result);
-            spokenReply = assistantReply;
+            spokenReply = fastPath.type === "price_list"
+              ? "Ho mostrato nel pannello la lista completa dei prezzi per le zone 1 e 2."
+              : assistantReply;
             append(assistantReply);
           }
         }
@@ -1252,7 +1922,6 @@ export default function Assistant() {
           content: assistantReply,
         });
       }
-      if (invoiceDraftRequest) await invoiceDraftRequest;
       setAgentStatus({ status: "Task complete", step: MAX_LOCAL_TOOL_ROUNDS, maxSteps: MAX_LOCAL_TOOL_ROUNDS, done: true });
       void loadSessions({ showLoading: false });
       if (voice && voiceModeRef.current) {
@@ -1266,7 +1935,7 @@ export default function Assistant() {
         await speakText(voiceParts.filter(Boolean).join(" "));
       }
     } catch (e) {
-      if (e?.name === "AbortError") {
+      if (e?.name === "AbortError" || e?.name === "CanceledError" || e?.code === "ERR_CANCELED") {
         if (preparedSessionId) {
           try {
             await api.post("/assistant/local/complete", {
@@ -1309,10 +1978,14 @@ export default function Assistant() {
       .replace(/[.,!?;:]/g, "")
       .trim()
       .replace(/\s+/g, " ");
+    if (invoiceDraftOpen && classifyAssistantInvoiceConfirmation(transcript)) {
+      await sendRef.current?.(transcript, { voice: true });
+      return;
+    }
     const pending = [...messagesRef.current].reverse().find((message) => message.pendingAction)?.pendingAction;
     if (pending) {
-      const approve = new Set(["si", "conferma", "confermo", "approva", "approvo", "procedi", "esegui", "yes", "confirm", "approve", "go ahead", "haan", "ji", "منظور", "ہاں", "جی", "تصدیق"]);
-      const cancel = new Set(["no", "annulla", "annullo", "cancella", "rifiuta", "cancel", "stop", "non confermo", "nahi", "nahin", "nahi karo", "نہیں", "منسوخ", "رد"]);
+      const approve = new Set(["si", "conferma", "confermo", "approva", "approvo", "procedi", "esegui", "yes", "confirm", "approve", "go ahead", "submit", "submit order", "invia ordine", "salva ordine", "manda ordine", "conferma ordine", "confirm order", "haan", "ji", "منظور", "ہاں", "جی", "تصدیق"]);
+      const cancel = new Set(["no", "annulla", "annullo", "cancella", "rifiuta", "cancel", "stop", "non confermo", "annulla ordine", "cancel order", "nahi", "nahin", "nahi karo", "نہیں", "منسوخ", "رد"]);
       if (approve.has(normalized)) {
         busyRef.current = true;
         setBusy(true);
@@ -1354,13 +2027,19 @@ export default function Assistant() {
     String(voice.lang || "").toLowerCase().startsWith(inputLanguage.prefix)
   );
   const hasPendingVoiceAction = messages.some((message) => message.pendingAction);
-  const hasVoiceSidePanel = !!voiceRecord || invoiceDraftOpen;
+  const showInvoiceDraft = invoiceDraftOpen;
+  const showOrderDraft = orderDraftOpen;
+  const hasVoiceSidePanel = !!voiceRecord || showInvoiceDraft || showOrderDraft;
 
   return (
-    <div className={`mx-auto w-full ${invoiceDraftOpen ? "max-w-[1600px]" : "max-w-7xl"}`}>
+    <div className="mx-auto w-full max-w-7xl">
       <PageHeader title="AI Business Agent" subtitle="Local Ollama · Live ERP data · Confirmed actions" />
-      <div className={`grid h-[min(760px,calc(100dvh-13rem))] min-h-[420px] w-full grid-cols-1 gap-4 ${invoiceDraftOpen ? "xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]" : "lg:grid-cols-[15rem_minmax(0,1fr)]"}`}>
-        {!invoiceDraftOpen && <div className="hidden min-h-0 lg:block"><SessionList
+      <div className={`grid h-[min(760px,calc(100dvh-13rem))] min-h-[420px] w-full grid-cols-1 gap-4 ${
+        showOrderDraft && !voiceMode
+          ? "grid-rows-[minmax(0,1fr)_minmax(170px,32vh)] lg:grid-rows-1 lg:grid-cols-[15rem_minmax(0,1fr)_20rem]"
+          : "lg:grid-cols-[15rem_minmax(0,1fr)]"
+      }`}>
+        <div className="hidden min-h-0 lg:block"><SessionList
           sessions={sessionsRequest.items}
           loading={sessionsRequest.loading}
           error={sessionsRequest.error}
@@ -1369,7 +2048,7 @@ export default function Assistant() {
           onNew={() => { setSid(null); setMessages([]); }}
           onDelete={remove}
           onRetry={() => { void loadSessions(); }}
-        /></div>}
+        /></div>
         <Card className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-slate-50/60">
           {busy && agentStatus && (
             <div className="flex items-center gap-3 border-b border-border bg-white px-4 py-2.5" role="status" aria-live="polite">
@@ -1421,31 +2100,56 @@ export default function Assistant() {
             <Btn type="submit" disabled={busy || !input.trim()} data-testid="chat-send-btn"><Send size={16} /> {busy ? "..." : "Send"}</Btn>
           </form>
         </Card>
-        {invoiceDraftOpen && !voiceMode && (
-          <Card className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-white" data-testid="assistant-invoice-draft-panel">
-            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3">
-              <div>
-                <h2 className="font-bold text-slate-800">Bozza invoice</h2>
-                <p className="text-xs text-slate-500">Non viene salvata finché non premi il pulsante nella form.</p>
-              </div>
-              <Btn type="button" variant="outline" className="px-2.5" onClick={closeInvoiceDraft} aria-label="Close invoice draft">
-                <X size={15} />
-              </Btn>
-            </header>
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
-              <InvoiceEditor
-                embedded
-                initialAssistantDraft={invoiceDraftSnapshot}
-                assistantDraftCommand={invoiceDraftCommand}
-                onAssistantDraftChange={updateInvoiceDraftSnapshot}
-              />
-            </div>
+        {showOrderDraft && !voiceMode && (
+          <Card className="min-h-0 min-w-0 overflow-y-auto bg-slate-50/60 p-3 lg:p-4" data-testid="assistant-order-preview-panel">
+            <OrderDraftPreview
+              draft={orderDraftSnapshot}
+              missing={orderDraftMissing}
+              processing={orderDraftProcessing}
+              submitting={orderDraftSubmitting || busy}
+              stage={orderDraftStage}
+              onSubmit={handleSubmitOrderDraft}
+              onCancelDraft={closeOrderDraft}
+            />
           </Card>
+        )}
+        {showInvoiceDraft && !voiceMode && (
+          <div className="fixed inset-0 z-50 flex items-stretch justify-start bg-slate-950/40 p-3 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="assistant-invoice-title" data-testid="assistant-invoice-draft-dialog">
+            <Card className="flex h-full w-full max-w-2xl flex-col overflow-hidden bg-white shadow-2xl" data-testid="assistant-invoice-draft-panel">
+              <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3">
+                <div>
+                  <h2 id="assistant-invoice-title" className="font-bold text-slate-800">Bozza invoice</h2>
+                  <p className="text-xs text-slate-500" role={invoiceDraftProcessing ? "status" : undefined}>
+                    {invoiceDraftProcessing ? "Sto interpretando i dati..." : "Non viene salvata finché non confermi l’invio."}
+                  </p>
+                </div>
+                <Btn type="button" variant="outline" className="px-2.5" onClick={closeInvoiceDraft} aria-label="Close invoice draft">
+                  <X size={15} />
+                </Btn>
+              </header>
+              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                <InvoiceEditor
+                  embedded
+                  initialAssistantDraft={invoiceDraftSnapshot}
+                  assistantDraftCommand={invoiceDraftCommand}
+                  assistantReviewMode={["review", "submitting", "additional_confirmation"].includes(invoiceDraftStage)}
+                  assistantSubmitRequest={invoiceDraftSubmitRequest}
+                  assistantVoiceFlow={voiceMode}
+                  onAssistantDraftChange={updateInvoiceDraftSnapshot}
+                  onAssistantDraftReadinessChange={handleInvoiceDraftReadinessChange}
+                  onAssistantDraftSubmitRequest={requestInvoiceDraftSubmission}
+                  onAssistantDraftSubmitState={handleInvoiceDraftSubmitState}
+                  onAssistantDraftSubmitted={handleInvoiceDraftSubmitted}
+                  onAssistantReviewEdit={() => setInvoiceDraftStage("ready")}
+                />
+              </div>
+            </Card>
+          </div>
         )}
       </div>
       {voiceMode && (
         <div
-          className={`fixed inset-0 ${invoiceDraftProcessing ? "z-[40]" : "z-[100]"} flex items-center justify-center bg-slate-950/60 p-4`}
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="assistant-voice-title"
@@ -1584,12 +2288,14 @@ export default function Assistant() {
                 <X size={16} /> Chiudi
               </Btn>
             </section>
-            {invoiceDraftOpen ? (
+            {showInvoiceDraft ? (
               <section className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-white p-3 text-left sm:p-5" aria-label="Invoice draft form">
                 <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-cyan-100 bg-cyan-50 px-3 py-2">
                   <div>
                     <p className="font-bold text-slate-800">Bozza invoice</p>
-                    <p className="text-xs text-slate-600">Non viene salvata finché non premi il pulsante nella form.</p>
+                    <p className="text-xs text-slate-600" role={invoiceDraftProcessing ? "status" : undefined}>
+                      {invoiceDraftProcessing ? "Sto interpretando i dati..." : "Non viene salvata finché non confermi l’invio."}
+                    </p>
                   </div>
                   <Btn type="button" variant="outline" className="px-2.5" onClick={closeInvoiceDraft} aria-label="Close invoice draft">
                     <X size={15} />
@@ -1599,7 +2305,27 @@ export default function Assistant() {
                   embedded
                   initialAssistantDraft={invoiceDraftSnapshot}
                   assistantDraftCommand={invoiceDraftCommand}
+                  assistantReviewMode={["review", "submitting", "additional_confirmation"].includes(invoiceDraftStage)}
+                  assistantSubmitRequest={invoiceDraftSubmitRequest}
+                  assistantVoiceFlow={voiceMode}
                   onAssistantDraftChange={updateInvoiceDraftSnapshot}
+                  onAssistantDraftReadinessChange={handleInvoiceDraftReadinessChange}
+                  onAssistantDraftSubmitRequest={requestInvoiceDraftSubmission}
+                  onAssistantDraftSubmitState={handleInvoiceDraftSubmitState}
+                  onAssistantDraftSubmitted={handleInvoiceDraftSubmitted}
+                  onAssistantReviewEdit={() => setInvoiceDraftStage("ready")}
+                />
+              </section>
+            ) : showOrderDraft ? (
+              <section className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50 p-3 text-left sm:p-5" aria-label="Order draft">
+                <OrderDraftPreview
+                  draft={orderDraftSnapshot}
+                  missing={orderDraftMissing}
+                  processing={orderDraftProcessing}
+                  submitting={orderDraftSubmitting || busy}
+                  stage={orderDraftStage}
+                  onSubmit={handleSubmitOrderDraft}
+                  onCancelDraft={closeOrderDraft}
                 />
               </section>
             ) : voiceRecord ? (
@@ -1608,18 +2334,22 @@ export default function Assistant() {
               </section>
             ) : (
               <aside className="hidden flex-1 flex-col justify-end p-8 text-left md:flex">
-                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-cyan-200/60">Ready</p>
-                <p className="mt-2 max-w-sm text-lg leading-relaxed text-slate-200">
-                  Chiedimi di cercare una fattura, controllare lo stock o preparare un’azione nel gestionale.
+                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-cyan-200/60">
+                  {invoiceDraftOpen ? "Preparing invoice" : "Ready"}
                 </p>
-                <p className="mt-3 text-sm text-slate-400">Le modifiche al gestionale richiedono sempre la tua conferma.</p>
+                <p className="mt-2 max-w-sm text-lg leading-relaxed text-slate-200">
+                  {invoiceDraftOpen
+                    ? "Dimmi il cliente, i prodotti e le quantità da inserire nella fattura."
+                    : "Chiedimi di cercare una fattura, controllare lo stock o preparare un’azione nel gestionale."}
+                </p>
+                {!invoiceDraftOpen && <p className="mt-3 text-sm text-slate-400">Le modifiche al gestionale richiedono sempre la tua conferma.</p>}
               </aside>
             )}
           </div>
         </div>
       )}
       <Modal
-        open={invoiceDraftProcessing}
+        open={invoiceDraftProcessing && !invoiceDraftOpen}
         onClose={stopGeneration}
         title="Aggiornamento bozza invoice"
       >

@@ -39,6 +39,50 @@ function parseExpense(query) {
   return { type: "create_expense", arguments: { description, amount } };
 }
 
+function parsePayment(query) {
+  const marker = /(?:registra(?:re)?|aggiungi|inserisci|register|record|log)\s+(?:(?:a|an|the|il|lo|la|un|una)\s+)?(?:payment|pagamento)\b/i.exec(query);
+  if (!marker) return null;
+
+  const remainder = query.slice(marker.index + marker[0].length).trim();
+  const invoiceMatch = /\b(?:invoice|fattura)\s+(?:(?:number|numero|no\.?)\s*)?(?:for|per|on|del|n\.?)?\s*#?([a-z0-9][a-z0-9./-]*)\b/i.exec(remainder);
+  if (!invoiceMatch) return null;
+
+  const beforeInvoice = remainder.slice(0, invoiceMatch.index);
+  const amountPattern = /(?<![\w./-])(?:(?:zar|r)\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\w./-])/gi;
+  const amountMatch = [...beforeInvoice.matchAll(amountPattern)].at(-1);
+  if (!amountMatch) return null;
+
+  const rawAmount = amountMatch[1];
+  let normalizedAmount = rawAmount;
+  if (rawAmount.includes(",") && rawAmount.includes(".")) {
+    normalizedAmount = rawAmount.replaceAll(",", "");
+  } else if (rawAmount.includes(",")) {
+    const decimalDigits = rawAmount.length - rawAmount.lastIndexOf(",") - 1;
+    normalizedAmount = decimalDigits === 3
+      ? rawAmount.replaceAll(",", "")
+      : rawAmount.replace(",", ".");
+  }
+  const amount = Number(normalizedAmount);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+
+  const method = /\b(?:eft|transfer|bank)\b/.test(query)
+    ? "EFT"
+    : /\bcard\b/.test(query)
+      ? "Card"
+      : /\bcash\b/.test(query)
+        ? "Cash"
+        : undefined;
+  return {
+    type: "record_payment",
+    tool: "record_payment",
+    arguments: {
+      invoice_number: invoiceMatch[1],
+      amount,
+      ...(method ? { method } : {}),
+    },
+  };
+}
+
 function findProductAndSize(query, prefixPattern) {
   const sizeMatch = /\b\d{2,4}\s*[x×]\s*\d{2,4}\b/.exec(query);
   if (!sizeMatch) return null;
@@ -74,6 +118,15 @@ function parsePrice(query) {
     tool: "get_price",
     arguments: { ...priceArguments, zone: Number(zone[1]) },
   };
+}
+
+function parsePriceList(query) {
+  if (!/\b(prezzi|prices|listino|price list)\b/.test(query)) return null;
+  if (/\b\d{2,4}\s*[x×]\s*\d{2,4}\b/.test(query)) return null;
+  const asksForAllPrices = /\b(tutti|tutte|all|every|complete|completo|completa)\b/.test(query);
+  const asksForBothZones = /\b(entrambe|tutte e due|both|zone 1 e 2|zone 1 and 2|zona 1 e zona 2|zone 1 and zone 2)\b/.test(query);
+  if (!asksForAllPrices && !asksForBothZones) return null;
+  return { type: "price_list", tool: "get_all_prices", arguments: {} };
 }
 
 function parseStock(query) {
@@ -171,7 +224,7 @@ function parseRecord(query) {
 export function detectAssistantFastPath(message) {
   const query = normalizeText(message);
   if (isGreeting(query)) return { type: "greeting" };
-  return parseExpense(query) || parsePrice(query) || parseStock(query) || parseRecord(query);
+  return parseExpense(query) || parsePayment(query) || parsePriceList(query) || parsePrice(query) || parseStock(query) || parseRecord(query);
 }
 
 function money(value) {
@@ -249,6 +302,19 @@ export function formatAssistantFastPathResult(fastPath, result) {
       return `${result.category} ${result.size}\n${zonePrice("Zona 1", result.zone_1)}\n${zonePrice("Zona 2", result.zone_2)}`;
     }
     return `${result.category} ${result.size} — ${zonePrice(`Zona ${fastPath.arguments.zone}`, result)}`;
+  }
+  if (fastPath.type === "price_list") {
+    const prices = result?.prices || [];
+    return [1, 2].map((zone) => {
+      const zonePrices = prices.filter((item) => Number(item.zone) === zone);
+      const rows = zonePrices.map((item) => {
+        const price = item.price == null || item.confirmed === false
+          ? "non configurato"
+          : money(item.price);
+        return `• ${item.category} ${item.size}: ${price}`;
+      });
+      return `Zona ${zone}${rows.length ? `\n${rows.join("\n")}` : "\nNessun prezzo configurato."}`;
+    }).join("\n\n");
   }
   if (fastPath.type === "stock_lookup") {
     const stock = result?.stock || [];

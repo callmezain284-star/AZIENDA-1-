@@ -145,23 +145,38 @@ def test_assistant_order_uses_today_normal_priority_and_underscore_destination(m
     )
     monkeypatch.setattr(server, "today_str", lambda: "2026-12-11")
 
-    async def propose():
+    async def propose(arguments):
         return await server.propose_assistant_action(
             "create_order",
-            {
-                "customer_name": "Acme Ltd",
-                "destination": "Wrong destination",
-                "priority": "Urgent",
-                "expected_ship_date": "2027-01-01",
-                "items": [{"qty": 2, "category": "Foam", "size": "910x100"}],
-            },
+            arguments,
             "session-1",
             {"id": "owner-1", "_active_company_id": server.DEFAULT_COMPANY_ID},
         )
 
-    asyncio.run(propose())
+    asyncio.run(propose({
+        "customer_name": "Acme Ltd",
+        "destination": "Wrong destination",
+        "priority": "Urgent",
+        "expected_ship_date": "2027-01-01",
+        "items": [{"qty": 2, "category": "Foam", "size": "910x100"}],
+    }))
 
     payload = actions.record["payload"]
     assert payload["destination"] == "_"
     assert payload["priority"] == "Normal"
     assert payload["expected_ship_date"] == "2026-12-11"
+    assert "2 x Foam 910x100" in actions.record["summary"]
+
+    with pytest.raises(HTTPException, match="category and product size"):
+        asyncio.run(propose({
+            "customer_name": "Acme Ltd",
+            "items": [{"qty": 2, "category": "Foam"}],
+        }))
+
+
+def test_assistant_order_category_aliases_are_specific():
+    assert server.normalize_assistant_order_category("MIX") == "Simple"
+    assert server.normalize_assistant_order_category("Simple/Mix color") == "Simple"
+    assert server.normalize_assistant_order_category("RIBBON") == "Ribbon Pink"
+    assert server.normalize_assistant_order_category("Ribbon Black") == "Ribbon Black"
+    assert server.normalize_assistant_order_category("Foam Custom") == "Foam Custom"

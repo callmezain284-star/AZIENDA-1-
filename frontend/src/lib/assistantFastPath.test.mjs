@@ -41,6 +41,27 @@ test("expense fast path handles decimal and grouped Rand amounts", () => {
   );
 });
 
+test("payment fast path requires an exact invoice number and amount", () => {
+  assert.deepEqual(
+    detectAssistantFastPath("register a payment of R 5,000.00 on invoice INV-001 via EFT"),
+    {
+      type: "record_payment",
+      tool: "record_payment",
+      arguments: { invoice_number: "inv-001", amount: 5000, method: "EFT" },
+    },
+  );
+  assert.deepEqual(
+    detectAssistantFastPath("registra un pagamento di 750 per fattura 2026-001"),
+    {
+      type: "record_payment",
+      tool: "record_payment",
+      arguments: { invoice_number: "2026-001", amount: 750 },
+    },
+  );
+  assert.equal(detectAssistantFastPath("register a payment of R500"), null);
+  assert.equal(detectAssistantFastPath("register a payment for invoice INV-001"), null);
+});
+
 test("latest ERP record phrases are routed to the matching record tool", () => {
   assert.deepEqual(detectAssistantFastPath("mostrami l'ultimo expense"), {
     type: "show_record",
@@ -79,6 +100,26 @@ test("price requests with an explicit size and zone bypass model inference", () 
     },
   );
   assert.equal(detectAssistantFastPath("qual è il prezzo di foam"), null);
+});
+
+test("requests for the full price list use the ERP in both zones", () => {
+  assert.deepEqual(
+    detectAssistantFastPath("mostrami tutti i prezzi di entrambe le zone"),
+    { type: "price_list", tool: "get_all_prices", arguments: {} },
+  );
+  assert.deepEqual(
+    detectAssistantFastPath("show all prices"),
+    { type: "price_list", tool: "get_all_prices", arguments: {} },
+  );
+  assert.match(
+    formatAssistantFastPathResult({ type: "price_list" }, {
+      prices: [
+        { zone: 1, category: "Foam", size: "910x100", price: 100, confirmed: true },
+        { zone: 2, category: "Foam", size: "910x100", price: 120, confirmed: true },
+      ],
+    }),
+    /Zona 1[\s\S]*Foam 910x100:.*100[\s\S]*Zona 2[\s\S]*Foam 910x100:.*120/,
+  );
 });
 
 test("stock lookup and new product requests require a product size", () => {

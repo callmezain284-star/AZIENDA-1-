@@ -22,6 +22,10 @@ import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
 import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
 import { invoiceOrderIdsFromSource } from "@/lib/invoiceSource.mjs";
 import {
+  findAssistantInvoiceCustomer,
+  getAssistantInvoiceDraftReadiness,
+} from "@/lib/assistantInvoiceDraft.mjs";
+import {
   QUOTATION_STATUS_META,
   quotationAvailabilityStatus,
   quotationValidUntil,
@@ -32,6 +36,7 @@ import { Copy, Download, Save, Send, CreditCard, Plus, Trash2, ArrowLeft, Ban, P
 import {
   canonicalInvoiceCategory,
   canonicalInvoiceSize,
+  matchAssistantInvoiceCategory,
   sameInvoicePriceCategory,
   invoiceCategoriesFor,
   invoicePriceCategory,
@@ -113,7 +118,15 @@ export default function InvoiceEditor({
   embedded = false,
   initialAssistantDraft = null,
   assistantDraftCommand = null,
+  assistantReviewMode = false,
+  assistantSubmitRequest = 0,
+  assistantVoiceFlow = false,
   onAssistantDraftChange,
+  onAssistantDraftReadinessChange,
+  onAssistantDraftSubmitRequest,
+  onAssistantDraftSubmitState,
+  onAssistantDraftSubmitted,
+  onAssistantReviewEdit,
 }) {
   const { user } = useAuth();
   const isGlobalOwner = !!(user?.is_primary_owner && user?.is_owner && !user?.is_worker);
@@ -148,6 +161,7 @@ export default function InvoiceEditor({
   const [assistantDraftCustomerPricesReady, setAssistantDraftCustomerPricesReady] = useState(!initialAssistantDraft?.customer_id);
   const [pendingAssistantDraftUpdate, setPendingAssistantDraftUpdate] = useState(null);
   const assistantDraftProcessedRef = useRef(0);
+  const assistantSubmitProcessedRef = useRef(0);
   const initialAssistantCustomerIdRef = useRef(initialAssistantDraft?.customer_id || "");
   const [intercompanyRecipientId, setIntercompanyRecipientId] = useState("");
   const [inv, setInv] = useState(() => ({
@@ -605,7 +619,13 @@ export default function InvoiceEditor({
   };
 
   const onCatSize = (idx, patch) => {
-    const it = { ...inv.items[idx], ...patch };
+    const currentItem = inv.items[idx];
+    const it = {
+      ...currentItem,
+      ...patch,
+      _assistantUnmatchedProduct: false,
+      ...(currentItem._assistantUnmatchedProduct ? { description: "" } : {}),
+    };
     const next = {
       ...it,
       price_override: false,
@@ -643,7 +663,8 @@ export default function InvoiceEditor({
     }
     if (it._manualPriceEdited || (it.price_override && !it._customerPrice)) return it;
     const cats = categoriesFor(zone);
-    const cat = cats.find((item) => canonicalInvoiceCategory(item) === canonicalInvoiceCategory(it.category)) || cats[0];
+    const cat = cats.find((item) => canonicalInvoiceCategory(item) === canonicalInvoiceCategory(it.category))
+      || (it.category || (it._assistantUnmatchedProduct ? "" : cats[0]));
     const r = lookupPrice(zone, cat, it.size);
     const base = {
       ...it,
@@ -788,9 +809,9 @@ export default function InvoiceEditor({
   };
 
   const setCustomerName = (name) => {
-    const match = customers.find((customer) => customer.active && customer.name.trim().toLowerCase() === name.trim().toLowerCase());
-    if (match) {
-      selectCustomer(match.id);
+    const resolution = findAssistantInvoiceCustomer(name, customers);
+    if (resolution.customer) {
+      selectCustomer(resolution.customer.id);
       return;
     }
     zoneLookupRef.current += 1;
@@ -808,21 +829,14 @@ export default function InvoiceEditor({
     let customerId = inv.customer_id || "";
     let customerToSelect = null;
     if (update.customer_name) {
-      const normalizeCustomerName = (value) => String(value || "")
-        .trim()
-        .toLocaleLowerCase("it-IT")
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "");
-      const normalizedName = normalizeCustomerName(update.customer_name);
-      const matches = customers.filter((customer) =>
-        customer.active !== false
-        && normalizeCustomerName(customer.name) === normalizedName
-      );
-      if (matches.length !== 1) {
-        toast.error(`Non ho trovato un cliente univoco chiamato "${update.customer_name}" nel gestionale.`);
-      } else {
-        customerToSelect = matches[0];
+      const resolution = findAssistantInvoiceCustomer(update.customer_name, customers);
+      if (resolution.matches.length > 1) {
+        toast.error(`Ho trovato più clienti simili a "${update.customer_name}": ${resolution.matches.slice(0, 5).map((customer) => customer.name).join(", ")}. Seleziona quello corretto.`);
+      } else if (resolution.customer) {
+        customerToSelect = resolution.customer;
         customerId = customerToSelect.id;
+      } else {
+        toast.error(`Non trovo "${update.customer_name}" tra i clienti attivi. Seleziona il cliente corretto dal campo Cliente.`);
       }
     }
 
@@ -855,12 +869,22 @@ export default function InvoiceEditor({
             invalidItems += 1;
             return [];
           }
-          return [{ ...makeEmptyItem(), qty, description }];
+          const unitPrice = Number(item.unit_price);
+          return [{
+            ...makeEmptyItem(),
+            qty,
+            description,
+            ...(unitPrice > 0 ? {
+              unit_price: unitPrice,
+              price_override: true,
+              _manualPriceEdited: true,
+            } : {}),
+          }];
         }
-        const category = categoriesFor(zone).find((candidate) =>
-          canonicalInvoiceCategory(candidate).toLocaleLowerCase("it-IT")
-            === canonicalInvoiceCategory(item.category).toLocaleLowerCase("it-IT")
-          || sameInvoicePriceCategory(candidate, item.category, unifiedPriceList)
+        const category = matchAssistantInvoiceCategory(
+          categoriesFor(zone),
+          item.category,
+          unifiedPriceList,
         );
         const requestedSize = String(item.size || "").trim();
         const size = requestedSize && category && sizesFor(zone, category).find((candidate) =>
@@ -868,9 +892,30 @@ export default function InvoiceEditor({
         );
         if (!category || (requestedSize && !size)) {
           invalidItems += 1;
-          return [];
+          const description = !category
+            ? [item.description, item.size].filter(Boolean).join(" ").trim()
+            : String(item.description || "").trim();
+          return [{
+            ...makeEmptyItem(),
+            category: category || "",
+            size: size || requestedSize,
+            description,
+            qty,
+            _assistantUnmatchedProduct: true,
+          }];
         }
-        return [{ ...makeEmptyItem(), category, size: size || "", qty }];
+        const unitPrice = Number(item.unit_price);
+        return [{
+          ...makeEmptyItem(),
+          category,
+          size: size || "",
+          qty,
+          ...(unitPrice > 0 ? {
+            unit_price: unitPrice,
+            price_override: true,
+            _manualPriceEdited: true,
+          } : {}),
+        }];
       });
     }
 
@@ -889,13 +934,16 @@ export default function InvoiceEditor({
           : current.items;
       return {
         ...current,
+        ...(update.customer_name && !current.customer_id ? { customer_name: update.customer_name } : {}),
+        ...(typeof update.made_by === "string" ? { made_by: update.made_by } : {}),
         zone: currentZone,
+        ...(typeof update.destination === "string" ? { destination: update.destination } : {}),
         ...(typeof update.notes === "string" ? { notes: update.notes } : {}),
         items,
       };
     });
     if (invalidItems) {
-      toast.error(`${invalidItems} prodotto/i non corrispondono al listino o alle misure disponibili e non sono stati aggiunti.`);
+      toast.error(`${invalidItems} prodotto/i non corrispondono al listino o alle misure disponibili. Li ho mantenuti nella bozza per la revisione: correggi categoria o misura prima dell'invio.`);
     }
     setPendingAssistantDraftUpdate(null);
   }, [
@@ -994,6 +1042,37 @@ export default function InvoiceEditor({
   const hasConfigIssue = inv.items.some((item) =>
     resolveInvoiceLineForIssue(item, inv.zone, unifiedPriceList, prices).needsConfig
   );
+  const assistantDraftReadiness = getAssistantInvoiceDraftReadiness({
+    customerName: inv.customer_name,
+    madeBy: inv.made_by,
+    items: inv.items,
+    freeformInvoiceItems,
+    hasConfigIssue,
+    catalogReady: assistantDraftCatalogReady && assistantDraftCustomerPricesReady,
+    updatePending: !!pendingAssistantDraftUpdate,
+  });
+  const assistantDraftMissingKey = assistantDraftReadiness.missing.join("|");
+  useEffect(() => {
+    if (
+      !embedded
+      || !onAssistantDraftReadinessChange
+      || !assistantDraftCatalogReady
+      || !assistantDraftCustomerPricesReady
+      || pendingAssistantDraftUpdate
+    ) return;
+    onAssistantDraftReadinessChange({
+      ready: assistantDraftReadiness.ready,
+      missing: assistantDraftReadiness.missing,
+    });
+  }, [
+    embedded,
+    assistantDraftCatalogReady,
+    assistantDraftCustomerPricesReady,
+    pendingAssistantDraftUpdate,
+    assistantDraftReadiness.ready,
+    assistantDraftMissingKey,
+    onAssistantDraftReadinessChange,
+  ]);
   const [busy, setBusy] = useState(false);
 
   const buildPayload = (status) => ({
@@ -1102,14 +1181,25 @@ export default function InvoiceEditor({
       status = "draft";
       deductStock = false;
     }
-    if (!validate(status) || busy || saveLockRef.current) return;
+    if (!validate(status) || busy || saveLockRef.current) return false;
     if (freeformInvoiceItems) deductStock = false;
+    const matchedCustomer = embedded
+      ? findAssistantInvoiceCustomer(inv.customer_name, customers).customer
+      : customers.find((customer) =>
+        customer.active !== false
+        && customer.name.trim().toLocaleLowerCase("it-IT")
+          === inv.customer_name.trim().toLocaleLowerCase("it-IT")
+      );
+    if (embedded && !resolvedCustomerId && !inv.customer_id && !matchedCustomer) {
+      toast.error("Seleziona un cliente esistente dal campo Cliente prima di inviare la fattura.");
+      return false;
+    }
     if (status !== "draft" && deductStock === null) {
       setPendingStockSubmit({ action: "save", status, downloadAfterSave, downloadDeliveryNoteAfterSave });
-      return;
+      return "additional_confirmation";
     }
     if (!id && saveNewEntries === null) {
-      const knownCustomer = customers.some((customer) => customer.active && customer.name.trim().toLowerCase() === inv.customer_name.trim().toLowerCase());
+      const knownCustomer = Boolean(matchedCustomer);
       const newProducts = [...new Map(invoiceItems
         .filter((item) => item.category?.trim() && item.size?.trim())
         .filter((item) => !item.price_override && !item._manualPriceEdited)
@@ -1119,12 +1209,12 @@ export default function InvoiceEditor({
         .map((item) => [`${invoicePriceCategory(item.category, unifiedPriceList).toLowerCase()}|${canonicalInvoiceSize(item.size)}`, item])).values()];
       if (!knownCustomer || newProducts.length) {
         setPendingSave({ status, newCustomer: !knownCustomer, newProducts, downloadAfterSave, downloadDeliveryNoteAfterSave, deductStock });
-        return;
+        return "additional_confirmation";
       }
     }
     saveLockRef.current = true;
     setBusy(true);
-    let customerId = resolvedCustomerId || inv.customer_id;
+    let customerId = resolvedCustomerId || inv.customer_id || matchedCustomer?.id || "";
     try {
       if (saveNewEntries && !customerId) {
         const existingCustomer = customers.find((customer) => customer.name.trim().toLowerCase() === inv.customer_name.trim().toLowerCase());
@@ -1184,7 +1274,7 @@ export default function InvoiceEditor({
             customerId,
             items: customerPriceEntriesToSave,
           });
-          return;
+          return "additional_confirmation";
         }
       }
       setPendingSave(null);
@@ -1193,7 +1283,7 @@ export default function InvoiceEditor({
       if (status !== "draft" && (res.status === "draft" || !res.number)) {
         toast.error("Invoice was not issued. It remains a draft; review the invoice and try again.");
         if (res.id) nav(`${invoicesPath}/${res.id}`);
-        return;
+        return false;
       }
       const submitted = !id && status !== "draft";
       if (submitted && saveCustomerPrices && customerPriceEntries?.length) {
@@ -1232,7 +1322,11 @@ export default function InvoiceEditor({
         );
       }
       setPendingSave(null);
-      if (downloadDeliveryNoteAfterSave && submitted) {
+      if (submitted && embedded && assistantVoiceFlow && onAssistantDraftSubmitted) {
+        setInv(res);
+        setPayRecords(res.payment_records || []);
+        await onAssistantDraftSubmitted(res);
+      } else if (downloadDeliveryNoteAfterSave && submitted) {
         nav(`${invoicesPath}/${res.id}?delivery-note=1&return-to-invoices=1`);
       } else if (downloadAfterSave && (submitted || isQuotation)) {
         setInv(res);
@@ -1244,6 +1338,7 @@ export default function InvoiceEditor({
         nav(submitted ? invoicesPath : `${invoicesPath}/${res.id}`);
       }
       if (id) { setInv(res); setEditAuthorization(""); }
+      return true;
     } catch (e) {
       const detail = e.response?.data?.detail;
       if (detail?.code === "INSUFFICIENT_STOCK") {
@@ -1254,8 +1349,28 @@ export default function InvoiceEditor({
       } else if (deductStock && typeof detail === "string" && detail.startsWith("Stock item not found for invoice line")) {
         requestMissingStock(detail, () => save(status, false, downloadAfterSave, false, false, customerId, saveCustomerPrices, customerPriceEntries, downloadDeliveryNoteAfterSave));
       } else toast.error(apiError(e));
+      return detail?.code === "INSUFFICIENT_STOCK"
+        || (deductStock && typeof detail === "string" && detail.startsWith("Stock item not found for invoice line"))
+        ? "additional_confirmation"
+        : false;
     } finally { saveLockRef.current = false; setBusy(false); }
   };
+
+  useEffect(() => {
+    if (!embedded || !assistantSubmitRequest || assistantSubmitRequest <= assistantSubmitProcessedRef.current) return;
+    assistantSubmitProcessedRef.current = assistantSubmitRequest;
+    onAssistantDraftSubmitState?.("submitting");
+    void save("issued").then((result) => {
+      if (result === "additional_confirmation") {
+        onAssistantDraftSubmitState?.("additional_confirmation");
+      } else if (!result) {
+        onAssistantDraftSubmitState?.("blocked");
+      }
+    }).catch((error) => {
+      toast.error(`Could not submit the invoice: ${apiError(error)}`);
+      onAssistantDraftSubmitState?.("blocked");
+    });
+  }, [assistantSubmitRequest, embedded]);
 
   const continuePendingCustomerPriceSave = (savePrices) => {
     const pending = pendingCustomerPriceSave;
@@ -1803,6 +1918,27 @@ export default function InvoiceEditor({
   return (
     <div className={pdfAutoDownload ? "invoice-auto-download" : ""} aria-busy={pdfAutoDownload}>
       {pdfAutoDownload && <p className="invoice-auto-download-status" role="status" data-testid="invoice-auto-download-status">Preparing invoice download…</p>}
+      {embedded && assistantReviewMode && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-200 bg-cyan-50 px-4 py-3" data-testid="assistant-invoice-review">
+          <div>
+            <p className="font-semibold text-slate-800">Controlla la fattura</p>
+            <p className="text-sm text-slate-600">Verifica cliente, prodotti, prezzi e totale. Dì “conferma” per inviare oppure scegli “Modifica”.</p>
+          </div>
+          <div className="flex shrink-0 gap-2">
+            <Btn type="button" variant="outline" onClick={onAssistantReviewEdit} data-testid="assistant-invoice-edit">
+              Modifica
+            </Btn>
+            <Btn
+              type="button"
+              disabled={busy}
+              onClick={onAssistantDraftSubmitRequest || (() => save("issued"))}
+              data-testid="assistant-invoice-confirm"
+            >
+              <Send size={15} /> {busy ? "Invio..." : "Conferma e invia"}
+            </Btn>
+          </div>
+        </div>
+      )}
       <div className="flex items-center justify-between mb-5 no-print">
       {!embedded && <button onClick={() => nav(invoicesPath)} className="flex items-center gap-2 text-sm font-semibold text-slate-500 hover:text-slate-800">
         <ArrowLeft size={16} /> Back to {isQuotation ? "Quotations" : "Invoices"}
@@ -1847,7 +1983,7 @@ export default function InvoiceEditor({
       )}
 
       <div className={`grid gap-6 ${embedded ? "grid-cols-1" : compactPreview ? "grid-cols-1 xl:grid-cols-[1fr_420px]" : "grid-cols-1 xl:grid-cols-5"}`}>
-        {!compactPreview && (
+        {!compactPreview && !assistantReviewMode && (
           <div className="xl:col-span-3 space-y-6 min-w-0">          <fieldset disabled={locked} className="space-y-6 min-w-0" data-testid="invoice-form">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <Card className="p-5"><h3 className="font-bold text-slate-800 font-display mb-4 flex items-center gap-2">1. Customer Information</h3>
@@ -1978,11 +2114,11 @@ export default function InvoiceEditor({
                         <input type="number" min="1" value={it.qty} onChange={(e) => updateItem(idx, { qty: e.target.value })} data-testid={`item-qty-${idx}`}
                           className="w-16 rounded-md border border-input bg-white px-2 py-2 text-center text-sm font-medium focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15" />
                       </td>
-                      <td className="px-2 py-2" colSpan={!freeformInvoiceItems && !it.category && it.description ? 2 : 1}>
+                      <td className="px-2 py-2" colSpan={!freeformInvoiceItems && !it.category && it.description && !it._assistantUnmatchedProduct ? 2 : 1}>
                         {freeformInvoiceItems ? (
                           <input value={it.description} placeholder="Enter item or service description" onChange={(e) => updateFreeformDescription(idx, e.target.value)} data-testid={`item-desc-${idx}`}
                             className="w-full rounded-md border border-input bg-white px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15" />
-                        ) : !it.category && it.description ? (
+                        ) : !it.category && it.description && !it._assistantUnmatchedProduct ? (
                           <input value={it.description} onChange={(e) => updateItem(idx, { description: e.target.value })} data-testid={`item-desc-${idx}`}
                             className="w-full rounded-md border border-input bg-white px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15" />
                         ) : (
@@ -1990,9 +2126,10 @@ export default function InvoiceEditor({
                         <input list={`invoice-category-options-${idx}`} value={it.category} placeholder="Select product" onChange={(e) => onCatSize(idx, { category: e.target.value, size: "" })} data-testid={`item-cat-${idx}`}
                           className="w-full min-w-[130px] rounded-md border border-input bg-white px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15" />
                         <datalist id={`invoice-category-options-${idx}`}>{categoriesFor(inv.zone).map((category) => <option key={category} value={category} />)}</datalist>
+                        {it._assistantUnmatchedProduct && it.description && <span className="mt-1 block text-[10px] text-slate-500">Recognized text: {it.description}</span>}
                         </>)}
                       </td>
-                      {!freeformInvoiceItems && !(!it.category && it.description) && <td className="px-2 py-2">
+                      {!freeformInvoiceItems && !(!it.category && it.description && !it._assistantUnmatchedProduct) && <td className="px-2 py-2">
                         <input list={`invoice-size-options-${idx}`} value={it.size} placeholder="Select size" onChange={(e) => onCatSize(idx, { size: e.target.value })} data-testid={`item-size-${idx}`}
                           className="w-full min-w-[110px] rounded-md border border-input bg-white px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15" />
                         <datalist id={`invoice-size-options-${idx}`}>{sizesFor(inv.zone, it.category).map((size) => <option key={size} value={size} />)}</datalist>
@@ -2005,6 +2142,7 @@ export default function InvoiceEditor({
                             className={`w-24 rounded-md border px-2 py-2 text-right text-sm font-mono ${it._needsConfig && it.size && !(it.price_override && Number(it.unit_price) > 0) ? "border-red-400 bg-red-50" : it.price_override ? "border-amber-400 bg-amber-50" : "border-input bg-white"}`} />
                           {it._customerPrice && it._customerPriceOriginal != null && Math.abs(Number(it.unit_price) - Number(it._customerPriceOriginal)) > 0.005 && <span title="Customer-specific price" className="text-[10px] font-extrabold text-[#ff6b00] drop-shadow-[0_0_4px_rgba(255,107,0,0.75)]">M</span>}
                         </div>
+                        {it._assistantUnmatchedProduct && <span className="text-[10px] text-amber-700 flex items-center gap-0.5 mt-0.5" data-testid={`item-unmatched-${idx}`}><AlertTriangle size={10} /> Product not matched to the catalog; review its category and size.</span>}
                         {it._needsConfig && it.size && <span className="text-[10px] text-red-600 flex items-center gap-0.5 mt-0.5" data-testid={`item-needs-config-${idx}`}><AlertTriangle size={10} /> {isManualInvoicePrice(it.category, it.size, unifiedPriceList) ? "Manual price required" : "Requires administrator confirmation"}</span>}
                       </td>
                       <td className="px-2 py-2 text-right font-mono font-semibold text-slate-800">{fmtMoney((Number(it.qty) || 0) * (Number(it.unit_price) || 0))}</td>
@@ -2211,7 +2349,10 @@ export default function InvoiceEditor({
           </div>
         </form>
       </Modal>
-      <Modal open={!!pendingSave} onClose={() => setPendingSave(null)} title="Save new customer or products?">
+      <Modal open={!!pendingSave} onClose={() => {
+        setPendingSave(null);
+        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
+      }} title="Save new customer or products?">
         {pendingSave && <div className="space-y-4">
           <p className="text-sm text-slate-600">It seems like you've added new information that does not exist in your lists. Do you want to save it?</p>
           {pendingSave.newCustomer && <p className="text-sm"><span className="font-semibold">New customer:</span> {inv.customer_name}</p>}
@@ -2242,7 +2383,10 @@ export default function InvoiceEditor({
           </div>
         </div>}
       </Modal>
-      <Modal open={!!pendingStockSubmit} onClose={() => setPendingStockSubmit(null)}
+      <Modal open={!!pendingStockSubmit} onClose={() => {
+        setPendingStockSubmit(null);
+        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
+      }}
         title={pendingStockSubmit?.action === "edit" ? "Update stock for edited invoice?" : "Deduct invoice items from stock?"}>
         {pendingStockSubmit && <div className="space-y-4">
           <p className="text-sm text-slate-600">
@@ -2271,7 +2415,10 @@ export default function InvoiceEditor({
           </div>
         </div>}
       </Modal>
-      <Modal open={!!pendingNegativeStock} onClose={() => setPendingNegativeStock(null)} title="Insufficient stock">
+      <Modal open={!!pendingNegativeStock} onClose={() => {
+        setPendingNegativeStock(null);
+        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
+      }} title="Insufficient stock">
         {pendingNegativeStock && <div className="space-y-4">
           <p className="text-sm text-slate-700">
             Attention: Some sizes are currently unavailable. Proceeding will make their stock negative. Do you want to continue?
@@ -2300,7 +2447,10 @@ export default function InvoiceEditor({
           </div>
         </div>}
       </Modal>
-      <Modal open={!!pendingUnmatchedStock} onClose={() => setPendingUnmatchedStock(null)} title="Invoice item not linked to stock">
+      <Modal open={!!pendingUnmatchedStock} onClose={() => {
+        setPendingUnmatchedStock(null);
+        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
+      }} title="Invoice item not linked to stock">
         {pendingUnmatchedStock && <div className="space-y-4">
           {!pendingUnmatchedStock.confirmed ? <>
             <p className="text-sm text-slate-700">

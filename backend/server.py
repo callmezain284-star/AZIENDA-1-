@@ -106,6 +106,7 @@ backup_scheduler_task = None
 fleet_notification_scheduler_task = None
 invoiced_delivery_note_cleanup_task = None
 legacy_migration_task = None
+assistant_temporary_reminder_scheduler_task = None
 INVOICED_DELIVERY_NOTE_RETENTION = timedelta(days=7)
 INVOICED_DELIVERY_NOTE_CLEANUP_INTERVAL_SECONDS = 60 * 60
 
@@ -123,6 +124,157 @@ def local_today():
 
 def today_str():
     return local_today().isoformat()
+
+
+def is_temporary_shipping_reminder_request(message):
+    text = re.sub(r"\s+", " ", str(message or "").strip().casefold())
+    if not text or text.endswith("?"):
+        return False
+    has_tomorrow = re.search(r"\b(domani|tomorrow)\b", text)
+    has_shipping = re.search(r"\b(?:sped\w*|speid\w*|ship\w*|dispatch\w*)\b", text)
+    has_orders = re.search(r"\b(?:ordin\w*|orders?)\b", text)
+    if not (has_tomorrow and has_shipping and has_orders):
+        return False
+    return not re.search(
+        r"\b(?:non|not|never)\b.{0,50}\b(?:sped\w*|speid\w*|ship\w*|dispatch\w*)\b",
+        text,
+    )
+
+
+def assistant_temporary_reminder_deadline(now=None):
+    current = (now or local_now()).astimezone(TZ)
+    tomorrow = current.date() + timedelta(days=1)
+    local_deadline = datetime(
+        tomorrow.year, tomorrow.month, tomorrow.day, 17, 30, tzinfo=TZ,
+    )
+    return tomorrow.isoformat(), local_deadline.astimezone(timezone.utc).isoformat()
+
+
+async def create_assistant_temporary_reminder(message, session_id, user, source_message_id):
+    if not is_temporary_shipping_reminder_request(message):
+        raise ValueError("A reminder can only be created for an explicit future shipping plan.")
+    note = str(message).strip()
+    if not note or len(note) > 2000:
+        raise ValueError("The temporary reminder must contain between 1 and 2000 characters.")
+
+    company_id = (
+        user.get("_active_company_id")
+        or active_company_id.get()
+        or DEFAULT_COMPANY_ID
+    )
+    reminders = base_db.assistant_temporary_reminders
+    query = {
+        "company_id": company_id,
+        "user_id": user["id"],
+        "source_message_id": source_message_id,
+    }
+    existing = await reminders.find_one(query, {"_id": 0})
+    if existing:
+        return existing
+
+    target_date, expires_at = assistant_temporary_reminder_deadline()
+    reminder = {
+        "id": new_id(),
+        **query,
+        "session_id": session_id,
+        "message": note,
+        "target_date": target_date,
+        "expires_at": expires_at,
+        "created_at": now_iso(),
+    }
+    try:
+        await reminders.insert_one(reminder)
+    except DuplicateKeyError:
+        existing = await reminders.find_one(query, {"_id": 0})
+        if existing:
+            return existing
+        raise
+    return reminder
+
+
+async def get_active_assistant_temporary_reminders(user):
+    company_id = (
+        user.get("_active_company_id")
+        or active_company_id.get()
+        or DEFAULT_COMPANY_ID
+    )
+    return await base_db.assistant_temporary_reminders.find(
+        {
+            "company_id": company_id,
+            "user_id": user["id"],
+            "expires_at": {"$gt": datetime.now(timezone.utc).isoformat()},
+        },
+        {"_id": 0, "id": 1, "message": 1, "target_date": 1, "expires_at": 1},
+    ).sort("expires_at", 1).to_list(10)
+
+
+async def process_expired_assistant_temporary_reminders(now=None):
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    due_reminders = await base_db.assistant_temporary_reminders.find(
+        {"expires_at": {"$lte": current.astimezone(timezone.utc).isoformat()}},
+        {"_id": 0},
+    ).to_list(100)
+    deleted_count = 0
+    for reminder in due_reminders:
+        company_id = reminder["company_id"]
+        company_db = tenant_database(client, base_db, company_id)
+        due_orders = await company_db.orders.count_documents({
+            "expected_ship_date": reminder["target_date"],
+            "status": {"$nin": ["Cancelled", "cancelled"]},
+        })
+        if due_orders:
+            event_key = f"assistant-temporary-reminder:{reminder['id']}"
+            order_label = "ordine" if due_orders == 1 else "ordini"
+            verb = "era" if due_orders == 1 else "erano"
+            participle = "previsto" if due_orders == 1 else "previsti"
+            notification = {
+                "id": new_id(),
+                "company_id": company_id,
+                "recipient_user_id": reminder["user_id"],
+                "type": "assistant_temporary_shipping_reminder",
+                "event_key": event_key,
+                "title": "Promemoria di spedizione scaduto",
+                "message": (
+                    f"Il promemoria temporaneo è stato eliminato. "
+                    f"{due_orders} {order_label} {verb} {participle} per la spedizione di oggi."
+                ),
+                "action_path": "/orders",
+                "created_at": now_iso(),
+                "read": False,
+                "dismiss_count": 0,
+                "permanently_dismissed": False,
+                "archived": False,
+            }
+            try:
+                await base_db.notifications.update_one(
+                    {
+                        "company_id": company_id,
+                        "event_key": event_key,
+                        "recipient_user_id": reminder["user_id"],
+                    },
+                    {"$setOnInsert": notification},
+                    upsert=True,
+                )
+            except DuplicateKeyError:
+                pass
+
+        result = await base_db.assistant_temporary_reminders.delete_one({
+            "id": reminder["id"],
+            "company_id": company_id,
+        })
+        deleted_count += result.deleted_count
+    return deleted_count
+
+
+async def scheduled_assistant_temporary_reminder_loop():
+    while True:
+        try:
+            await process_expired_assistant_temporary_reminders()
+        except Exception:
+            logging.exception("Temporary assistant shipping reminders could not be processed")
+        await asyncio.sleep(30)
 
 COMPANY_PROFILES = [
     {"id": "superiqfoam", "name": "SUPERIQFOAM", "username": "SUPERIQFOAM"},
@@ -23271,6 +23423,7 @@ def assistant_gateway_system_message(snapshot, voice_mode=False, language=None):
         "stock",
         "low_stock",
         "open_orders",
+        "active_temporary_reminders",
         "upcoming_deliveries",
         "attendance_today",
         "expenses_this_month",
@@ -23330,6 +23483,22 @@ INVOICE DRAFT UI
 - Requests to create or prepare an invoice open the real invoice form beside the assistant.
 - Never create, save, issue, or claim to have saved an invoice from chat; the user saves it manually in the form.
 - Use only details the user provided. Ask briefly for any required customer or product information that remains missing.
+
+CONVERSATION, VOICE, AND CORRECTIONS
+- Treat short replies and references such as "that one", "same customer", or "change it to 5" as continuations when the conversation history makes the reference clear.
+- Apply a correction only to the corrected field and preserve other details already provided. Do not ask again for information that is still clear in the conversation.
+- Voice messages may contain transcription errors. Do not guess unclear names, quantities, sizes, dates, or prices; ask one concise question or show likely ERP matches when needed.
+- Explicit ERP order requests use the order-draft flow. Collect a clear customer and at least one product with a positive quantity; ask for missing details. The order is only proposed for confirmation and is not created until the user confirms.
+
+ERP ANALYSIS
+- Use the available ERP search tools for exact records; snapshot lists are previews and are not exhaustive.
+- For comparisons, align date ranges, status, units, and record types. State the period and calculation basis, and distinguish invoiced amounts from cash collected and outstanding balances.
+- Describe only anomalies supported by the returned records. Do not claim a cause unless ERP data establishes it; state when the available data is insufficient.
+
+TEMPORARY SHIPPING REMINDERS
+- When the user explicitly says one or more orders must be shipped tomorrow, save their exact message with remember_temporary_shipping. This is a temporary note, not an ERP order; do not call create_order unless they explicitly ask to create an order.
+- Tell the user the note expires tomorrow at 17:30 Africa/Johannesburg. At expiry it is deleted; an app notification is sent only if one or more non-cancelled ERP orders are scheduled to ship that day.
+- Only reminders listed in active_temporary_reminders are current. Do not revive an expired shipping plan from conversation history.
 """ + language_instruction
 
 
@@ -23432,7 +23601,7 @@ async def _assistant_gateway_chat_stream(messages, *, include_tools=True):
                 json=request_body,
             ) as response:
                 if response.status_code >= 400:
-                    await response.aread()
+                    response_body = await response.aread()
                     if response.status_code == 401:
                         raise AssistantGatewayError(
                             "Il Worker Cloudflare ha rifiutato la configurazione. Verifica il secret del gateway nei Secrets del backend."
@@ -23444,6 +23613,29 @@ async def _assistant_gateway_chat_stream(messages, *, include_tools=True):
                     if response.status_code in {402, 429}:
                         raise AssistantGatewayError(
                             "La quota gratuita Cloudflare è temporaneamente esaurita. Nessun servizio a pagamento è stato usato."
+                        )
+                    if response.status_code == 400:
+                        detail = ""
+                        try:
+                            error_payload = json.loads(response_body)
+                        except (TypeError, json.JSONDecodeError):
+                            error_payload = {}
+                        if isinstance(error_payload, dict):
+                            error = error_payload.get("error")
+                            if isinstance(error, dict):
+                                detail = str(error.get("message") or "")
+                            elif isinstance(error, str):
+                                detail = error
+                            if not detail and isinstance(error_payload.get("errors"), list):
+                                detail = "; ".join(
+                                    str(item.get("message"))
+                                    for item in error_payload["errors"]
+                                    if isinstance(item, dict) and item.get("message")
+                                )
+                        detail = re.sub(r"\s+", " ", detail).strip()[:400]
+                        suffix = f": {detail}" if detail else ""
+                        raise AssistantGatewayError(
+                            f"Il Worker Cloudflare ha rifiutato la richiesta AI (HTTP 400){suffix}"
                         )
                     raise AssistantGatewayError(
                         f"Il Worker Cloudflare non è disponibile (HTTP {response.status_code})."
@@ -23584,6 +23776,16 @@ DATA_TOOLS = [{
 }, {
     "type": "function",
     "function": {
+        "name": "get_all_prices",
+        "description": "Read the active ERP price list for both zones. Use for requests to show all configured category and size prices.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
         "name": "get_audit",
         "description": "Review ERP audit history. Use entity and entity_id to explain a record, change or decision.",
         "parameters": {
@@ -23658,6 +23860,22 @@ DATA_TOOLS = [{
                 "employee_name": {"type": "string", "maxLength": 100},
             },
             "required": ["period_start", "period_end"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "remember_temporary_shipping",
+        "description": (
+            "Save the user's explicit plan to ship one or more orders tomorrow as a temporary "
+            "assistant note. Use this when the user says tomorrow's orders need to be shipped, "
+            "including in Italian. It expires tomorrow at 17:30 Africa/Johannesburg and creates "
+            "no ERP order. Only use for an explicit shipping plan, not questions or negated plans."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"note": {"type": "string", "maxLength": 2000}},
+            "required": ["note"],
         },
     },
 }]
@@ -23769,6 +23987,24 @@ ACTION_TOOLS = [{
                 "category": {"type": "string"},
             },
             "required": ["description", "amount"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "record_payment",
+        "description": "Propose recording a payment against one exact issued invoice. Require the exact invoice number and amount; never guess a customer or invoice. The ERP asks for explicit confirmation before recording it.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "invoice_number": {"type": "string", "minLength": 1, "maxLength": 80},
+                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "method": {"type": "string", "maxLength": 80},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD payment date"},
+                "reference": {"type": "string", "maxLength": 200},
+                "notes": {"type": "string", "maxLength": 1000},
+            },
+            "required": ["invoice_number", "amount"],
         },
     },
 }, {
@@ -24449,6 +24685,25 @@ async def assistant_data_tool(name: str, arguments: Dict[str, Any], user: Dict[s
             "zone_1": zone_1,
             "zone_2": zone_2,
         }
+    if name == "get_all_prices":
+        records = await listall(
+            "prices",
+            {"archived": {"$ne": True}, "active": {"$ne": False}},
+            sort=("zone", 1),
+            limit=5000,
+        )
+        return {
+            "prices": [
+                {
+                    "zone": record.get("zone", 1),
+                    "category": record.get("category", ""),
+                    "size": record.get("size", ""),
+                    "price": record.get("price"),
+                    "confirmed": record.get("confirmed", True),
+                }
+                for record in records
+            ]
+        }
     if name == "get_audit":
         query = {}
         if arguments.get("entity"):
@@ -24551,24 +24806,18 @@ ASSISTANT_RULES = """You are the business assistant for SUPER IQ-FOAM, a foam ma
 
 AGENT BEHAVIOR
 - Operate as an ERP agent, not only as a chatbot.
-- Available skills: create_invoice, create_expense, manage_customers, analyze_invoices, control_stock, update_stock, create_stock, analyze_orders, create_orders, create_quotations, managerial_reports, document_search, audit_explanation, pdf_export.
-- Salary skill: calculate salaries from attendance, piecework, hourly/weekly/monthly rates, overtime, advances and cuts. It may explain and calculate, but it must not record or pay salaries.
-- Expense skill: when asked to record an expense, use create_expense with its description and amount. Default category to General; the ERP sets today's date and Cash payment method automatically. Prepare the action for explicit confirmation.
-- PDF export skill: when the user requests extracted data, a document, report or PDF, use export_report and deliver a downloadable PDF. Never modify ERP data during export.
-- PDF customization skill: translate special requests into include_columns, exclude_columns, filters, sort_by, sort_desc, group_by and orientation. Do not show sensitive or excluded columns. If the request only names what to exclude or include, infer the remaining ERP fields conservatively.
+- Use only capabilities backed by tools or workflows available in this chat. Invoice creation uses the visible form; ERP searches and temporary shipping reminders use tools.
 - The agent cannot make irreversible or discretionary decisions. It explains evidence and alternatives, then presents a confirmation for the human owner.
 - For each request, identify the objective, collect the minimum necessary evidence, compare relevant records, and execute or propose the next justified action.
-- For invoice creation, ask only: customer, price zone (1 or 2), category, size, and quantity. Do not ask for invoice date, due date, notes, unit price, stock deduction, or payment terms.
-- For order creation, ask only for the customer and products or order lines when missing. Always use destination `_`, priority `Normal`, and today's date as the expected ship date without asking. Resolve customer data and create only after explicit confirmation.
-- For stock quantity changes, use search_stock first. If the user gives a target quantity, compare it with the live current quantity and propose only the difference as adjustment_in or adjustment_out. If they ask to add/remove a quantity, use that exact amount. Never change opening balances; use stock_movement and do not ask for a reason.
-- For a new stock product, use create_stock with the product and size. Opening quantity defaults to zero and threshold to five; do not invent selling prices or costs. Wait for explicit confirmation.
-- When asked for a product price in both zones, use get_prices_both_zones and report the ERP result for each zone.
-- When asked to show an identified invoice, search for it and fetch its full details with get_invoice. If no invoice is identified, use show_erp_record with resource invoice to show the latest one. Show the latest expense, order, GRV or payment, or an employee's salary, with show_erp_record so the record appears inside AI Agent. For "all expenses/invoices/payments today", use the matching *_today resource; when both expenses and invoices are requested, use today_financial_records. For "latest/most recently recorded payment", use latest_payment. For salary, provide the employee's name and use the current Monday–Saturday work week unless the user specifies another period.
-- Resolve the customer by name and resolve every unit price from the ERP price list for the selected zone. If a category or size is ambiguous, ask one short question listing the likely matches.
+- For invoice creation, use the invoice form workflow. Collect the customer, preparer when missing, price zone when it is not already clear, and each product's category, size and quantity. Use configured ERP prices; ask for an explicit price only when no catalog price is available and the form requires one. Do not ask for invoice date, due date, notes, stock deduction, or payment terms.
+- For order questions, search live open orders when needed. If asked to create an order, direct the user to the ERP order form; do not claim to have prepared or submitted one.
+- For stock questions, use search_stock for live quantities. Do not claim to change stock unless a matching action tool is exposed in the current conversation. Never change opening balances.
+- For product prices, use only values included in the ERP data or the invoice form; if a lookup is not available here, say so instead of guessing.
+- Resolve the customer by name in ERP results. In the invoice form, use configured ERP prices; if a category or size is ambiguous, ask one short question listing likely matches.
 - Use ERP lookup tools for factual questions about the business. This assistant has no live web search.
 - Break complex requests into up to twelve internal steps. A step may search records, verify context, calculate a result, or prepare a confirmation.
 - Prefer a complete result over a sequence of questions. Ask only one precise question when essential information is genuinely missing.
-- Before changing ERP data, verify the exact customer or record, calculate the proposed payload, and create a pending confirmation.
+- Before recommending an ERP change, verify the exact customer or record where possible and describe the relevant details; route the user to the ERP form to make the change.
 - Never attempt an action outside the allowlisted tools. Never bypass confirmation for write operations.
 - At the end, summarize the conclusion and any remaining risk or action.
 
@@ -24579,7 +24828,7 @@ STRICT OPERATING RULES
 4) Keep answers concise, practical and business-focused. Prefer short bullets, brief summary tables, and action-led responses.
 5) Always use South African Rand formatting, e.g. R 1,234.56.
 6) If discussing profit, explain that total invoiced is not the same as collected revenue. Estimated result = payments received minus recorded expenses, Buyings, calculated salaries, and accepted GRV costs; note that it is an estimate based on records in the ERP.
-7) You may propose ERP changes for customers, quotations, invoices, expenses, stock products, stock settings, and stock movements by using the provided action tools. Never execute a change directly: create a pending action and wait for the user to confirm it in the ERP interface.
+7) Do not claim to perform ERP write actions from this chat. Invoice creation uses the invoice form; direct other write requests to their ERP form.
    Never propose payments, voiding, permanent deletion, reopening, stock deletion, or changes to opening balances.
 8) If the user asks for a number but the ERP does not contain it, say: "I don't have enough data in the ERP to confirm this." Do not answer from memory.
 9) If the question is ambiguous, ask one short clarifying question instead of guessing.
@@ -24617,11 +24866,14 @@ class AssistantInvoiceDraftItem(BaseModel):
     size: Optional[str] = Field(default=None, max_length=80)
     description: Optional[str] = Field(default=None, max_length=300)
     qty: Optional[float] = Field(default=None, gt=0, le=1000000)
+    unit_price: Optional[float] = Field(default=None, gt=0)
 
 
 class AssistantInvoiceDraftState(BaseModel):
     customer_name: Optional[str] = Field(default=None, max_length=160)
+    made_by: Optional[str] = Field(default=None, max_length=160)
     zone: Optional[Literal[1, 2]] = None
+    destination: Optional[str] = Field(default=None, max_length=160)
     notes: Optional[str] = Field(default=None, max_length=2000)
     items: List[AssistantInvoiceDraftItem] = Field(default_factory=list, max_length=30)
 
@@ -24634,9 +24886,45 @@ class AssistantInvoiceDraftIn(BaseModel):
 
 class AssistantInvoiceDraftUpdate(BaseModel):
     customer_name: Optional[str] = Field(default=None, max_length=160)
+    made_by: Optional[str] = Field(default=None, max_length=160)
     zone: Optional[Literal[1, 2]] = None
+    destination: Optional[str] = Field(default=None, max_length=160)
     notes: Optional[str] = Field(default=None, max_length=2000)
     items: Optional[List[AssistantInvoiceDraftItem]] = Field(default=None, max_length=30)
+
+
+class AssistantOrderDraftItem(BaseModel):
+    category: Optional[str] = Field(default=None, max_length=120)
+    size: Optional[str] = Field(default=None, max_length=80)
+    qty: Optional[float] = Field(default=None, gt=0, le=1000000)
+
+
+class AssistantOrderDraftState(BaseModel):
+    customer_name: Optional[str] = Field(default=None, max_length=160)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    items: List[AssistantOrderDraftItem] = Field(default_factory=list, max_length=30)
+
+
+class AssistantOrderDraftIn(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    current_draft: AssistantOrderDraftState = Field(default_factory=AssistantOrderDraftState)
+    language: Optional[Literal["it", "en", "ur"]] = None
+
+
+class AssistantOrderDraftUpdate(BaseModel):
+    customer_name: Optional[str] = Field(default=None, max_length=160)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    items: Optional[List[AssistantOrderDraftItem]] = Field(default=None, max_length=30)
+
+
+def normalize_assistant_order_category(value):
+    category = str(value or "").strip()
+    key = re.sub(r"\s+", " ", category.casefold())
+    if key in {"mix", "mix color", "simple", "simple mix", "simple/mix", "simple/mix color"}:
+        return "Simple"
+    if key == "ribbon":
+        return "Ribbon Pink"
+    return category
 
 
 class AssistantLocalPrepareIn(BaseModel):
@@ -24691,7 +24979,10 @@ def assistant_local_system_message(voice_mode=False):
         "strumenti possibile e non ripetere una ricerca già completata. Dopo aver ricevuto il "
         "risultato sufficiente, rispondi subito senza altri passaggi. Se l'utente saluta, "
         "rispondi con un saluto breve. Valuta le date secondo Africa/Johannesburg; valuta "
-        "gli importi in Rand sudafricani."
+        "gli importi in Rand sudafricani. Se l'utente dice esplicitamente che domani deve spedire "
+        "uno o più ordini, usa remember_temporary_shipping per salvare il testo esatto fino a domani "
+        "alle 17:30 Africa/Johannesburg. È solo una nota temporanea, non un ordine ERP; non creare "
+        "ordini a meno che l'utente lo chieda esplicitamente."
     )
     if voice_mode:
         instructions += (
@@ -24724,6 +25015,13 @@ async def assistant_local_prepare(body: AssistantLocalPrepareIn, user=Depends(ge
     ).sort("created_at", -1).to_list(8)
     history.reverse()
     system = assistant_local_system_message(body.voice_mode)
+    active_reminders = await get_active_assistant_temporary_reminders(user)
+    if active_reminders:
+        system += (
+            "\n\nACTIVE TEMPORARY SHIPPING REMINDERS\n"
+            + json.dumps(active_reminders, ensure_ascii=False, default=str)
+            + "\nOnly these listed reminders are active; do not revive expired plans from chat history."
+        )
     await db.assistant_messages.insert_one({
         "id": new_id(),
         "session_id": sid,
@@ -24754,7 +25052,36 @@ async def assistant_local_tool(body: AssistantLocalToolIn, user=Depends(get_curr
         raise HTTPException(404, "Conversation not found")
 
     events = []
-    if body.name in ASSISTANT_DATA_TOOL_NAMES:
+    if body.name == "remember_temporary_shipping":
+        latest_user_message = await db.assistant_messages.find(
+            {"session_id": body.session_id, "role": "user"},
+            {"_id": 0, "id": 1, "content": 1},
+        ).sort("created_at", -1).to_list(1)
+        if not latest_user_message:
+            raise HTTPException(400, "There is no user message to save as a reminder")
+        latest = latest_user_message[0]
+        try:
+            reminder = await create_assistant_temporary_reminder(
+                latest.get("content", ""),
+                body.session_id,
+                user,
+                latest["id"],
+            )
+            result = {
+                "saved": True,
+                "target_date": reminder["target_date"],
+                "expires_at": reminder["expires_at"],
+                "note": reminder["message"],
+                "orders_will_be_created": False,
+            }
+            events.append({
+                "type": "temporary_reminder_created",
+                "target_date": reminder["target_date"],
+                "expires_at": reminder["expires_at"],
+            })
+        except ValueError as error:
+            result = {"saved": False, "error": str(error)}
+    elif body.name in ASSISTANT_DATA_TOOL_NAMES:
         try:
             result = await assistant_data_tool(body.name, body.arguments, user)
         except HTTPException as error:
@@ -24870,6 +25197,7 @@ def assistant_action_label(action: str) -> str:
         "create_quotation": "Create draft quotation",
         "create_invoice": "Create invoice",
         "create_expense": "Record expense",
+        "record_payment": "Record payment",
         "stock_movement": "Post stock movement",
         "create_stock": "Add stock product",
         "create_order": "Create order",
@@ -24970,6 +25298,75 @@ async def propose_assistant_action(action: str, arguments: Dict[str, Any], sid: 
                 f"{assistant_action_label(action)}: {body.description} - "
                 f"ZAR {body.amount:.2f} (Cash, {body.date})"
             )
+        elif action == "record_payment":
+            invoice_number = str(arguments.get("invoice_number") or "").strip()
+            if not invoice_number:
+                raise ValueError("An exact invoice number is required")
+            if len(invoice_number) > 80:
+                raise ValueError("Invoice number is too long")
+            invoices = await db.invoices.find(
+                {
+                    "number": {
+                        "$regex": f"^{re.escape(invoice_number)}$",
+                        "$options": "i",
+                    },
+                    "archived": {"$ne": True},
+                },
+                {"_id": 0},
+            ).limit(2).to_list(length=2)
+            if not invoices:
+                raise ValueError(f"No active invoice matches number '{invoice_number}'")
+            if len(invoices) > 1:
+                raise ValueError(f"More than one invoice matches '{invoice_number}'; specify its exact number")
+            invoice = invoices[0]
+            if invoice.get("document_type") == "quotation":
+                raise ValueError("Payments cannot be recorded for a quotation")
+            if invoice.get("status") in {"draft", "void"} or not invoice.get("number"):
+                raise ValueError("Payments can only be recorded for an issued invoice")
+
+            payment_data = {
+                key: value
+                for key, value in arguments.items()
+                if key in PaymentIn.model_fields
+            }
+            if not payment_data.get("method"):
+                payment_data["method"] = "Cash"
+            body = PaymentIn.model_validate(payment_data)
+            if not math.isfinite(body.amount) or body.amount <= 0:
+                raise ValueError("Payment amount must be greater than zero")
+            existing_payments = await listall(
+                "payments",
+                {
+                    "invoice_id": invoice["id"],
+                    "reversed": {"$ne": True},
+                    "archived": {"$ne": True},
+                },
+                limit=None,
+            )
+            calculated_invoice = deepcopy(invoice)
+            calculated_invoice["amount_paid"] = dsum(
+                payment.get("amount", 0) for payment in existing_payments
+            )
+            compute_invoice(calculated_invoice)
+            outstanding = r2(calculated_invoice.get("outstanding", 0))
+            if outstanding <= 0:
+                raise ValueError("This invoice has no outstanding balance")
+            if r2(body.amount) > outstanding:
+                raise ValueError(f"Payment exceeds the current outstanding balance of R {outstanding:.2f}")
+            remaining = r2(outstanding - r2(body.amount))
+
+            payload = {
+                "invoice_id": invoice["id"],
+                "payment": body.model_dump(exclude={"idempotency_key"}),
+            }
+            summary = (
+                f"{assistant_action_label(action)} of ZAR {r2(body.amount):.2f} "
+                f"for invoice {invoice['number']} ({invoice.get('customer_name') or 'customer unavailable'}); "
+                f"method {body.method}, date {body.date}, outstanding before ZAR {outstanding:.2f}, "
+                f"after ZAR {remaining:.2f}"
+                + (f", reference {body.reference}" if body.reference else "")
+                + (f", notes {body.notes}" if body.notes else "")
+            )
         elif action == "stock_movement":
             stock_id = str(arguments.get("stock_id", "")).strip()
             stock = await db.stock.find_one({"id": stock_id}, {"_id": 0}) if stock_id else None
@@ -25024,15 +25421,23 @@ async def propose_assistant_action(action: str, arguments: Dict[str, Any], sid: 
                     raise ValueError("Which customer do you mean? Matches: " + ", ".join(m["name"] for m in matches))
             if not exact:
                 raise ValueError("Customer not found")
-            normalized_items = [
-                {
+            requested_items = arguments.get("items", [])
+            if not isinstance(requested_items, list):
+                raise ValueError("Order items must be a list")
+            normalized_items = []
+            for item in requested_items:
+                if not isinstance(item, dict):
+                    raise ValueError("Every order item must include a category, product size and quantity")
+                normalized_item = {
                     "qty": float(item.get("qty", 0) or 0),
-                    "category": str(item.get("category", "")).strip(),
+                    "category": normalize_assistant_order_category(item.get("category", "")),
                     "size": str(item.get("size", "")).strip(),
                 }
-                for item in arguments.get("items", [])
-                if float(item.get("qty", 0) or 0) > 0
-            ]
+                if normalized_item["qty"] <= 0:
+                    raise ValueError("Every order item must have a quantity greater than zero")
+                if not normalized_item["category"] or not normalized_item["size"]:
+                    raise ValueError("Every order item must include a category and product size")
+                normalized_items.append(normalized_item)
             if not normalized_items:
                 raise ValueError("At least one order item with quantity greater than zero is required")
             body = OrderIn.model_validate({
@@ -25043,8 +25448,8 @@ async def propose_assistant_action(action: str, arguments: Dict[str, Any], sid: 
                 "customer_email": exact.get("email", ""),
                 "destination": "_",
                 "products": arguments.get("products") or "\n".join(
-                    f"{item.get('qty', '')} x {' '.join(str(v) for v in (item.get('category', ''), item.get('size', '')) if v)}"
-                    for item in arguments.get("items", [])
+                    f"{item['qty']:g} x {' '.join(value for value in (item['category'], item['size']) if value)}"
+                    for item in normalized_items
                 ),
                 "items": normalized_items,
                 "priority": "Normal",
@@ -25054,9 +25459,14 @@ async def propose_assistant_action(action: str, arguments: Dict[str, Any], sid: 
             })
             payload = body.model_dump()
             payload["reason"] = str(arguments.get("reason", "")).strip() or "Prepared by the ERP AI agent"
+            items_summary = "; ".join(
+                f"{item['qty']:g} x {' '.join(value for value in (item['category'], item['size']) if value)}"
+                for item in normalized_items
+            )
             summary = (
                 f"Create order for {exact['name']} - {body.priority} priority - "
-                f"destination {body.destination} - ship date {body.expected_ship_date}"
+                f"items: {items_summary} - destination {body.destination} - "
+                f"ship date {body.expected_ship_date}"
             )
         elif action == "update_stock":
             stock_id = str(arguments.get("stock_id", "")).strip()
@@ -25151,6 +25561,23 @@ async def assistant_confirm_action(action_id: str, user=Depends(get_current_user
             body = ExpenseIn.model_validate(payload)
             result = await add_expense(body, user)
             action_result = {"id": result["id"], "description": result["description"], "amount": result["amount"]}
+        elif kind == "record_payment":
+            invoice_id = str(payload.get("invoice_id") or "").strip()
+            payment_data = dict(payload.get("payment") or {})
+            if not invoice_id:
+                raise HTTPException(400, "The payment proposal has no invoice")
+            payment_data["idempotency_key"] = f"assistant-{action_id}"
+            body = PaymentIn.model_validate(payment_data)
+            result = await record_payment(invoice_id, body, user)
+            if not isinstance(result, dict) or not result.get("id"):
+                raise HTTPException(502, "The ERP did not confirm the payment record")
+            action_result = {
+                "id": result["id"],
+                "invoice_id": result.get("invoice_id"),
+                "invoice_number": result.get("invoice_number"),
+                "amount": result.get("amount"),
+                "method": result.get("method"),
+            }
         elif kind == "stock_movement":
             stock_id = str(payload.pop("stock_id", "")).strip()
             body = MovementIn.model_validate(payload)
@@ -25226,10 +25653,12 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
-    try:
-        _assistant_gateway_config()
-    except AssistantGatewayError as error:
-        raise HTTPException(503, str(error)) from error
+    reminder_request = is_temporary_shipping_reminder_request(text)
+    if not reminder_request:
+        try:
+            _assistant_gateway_config()
+        except AssistantGatewayError as error:
+            raise HTTPException(503, str(error)) from error
     sid = body.session_id
     if sid and not await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}):
         raise HTTPException(404, "Conversation not found")
@@ -25237,15 +25666,72 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         sid = new_id()
         await db.assistant_sessions.insert_one({"id": sid, "user_id": user["id"], "title": text[:60], "created_at": now_iso(), "updated_at": now_iso()})
     history = await db.assistant_messages.find({"session_id": sid}, {"_id": 0}).sort("created_at", 1).to_list(40)
-    system = assistant_gateway_system_message(await business_snapshot(user), body.voice_mode, body.language)
-    await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "user", "content": text, "created_at": now_iso()})
-    messages = [{"role": "system", "content": system}]
-    messages.extend({"role": m["role"], "content": m["content"]} for m in history)
-    messages.append({"role": "user", "content": text})
+    user_message_id = new_id()
+    await db.assistant_messages.insert_one({
+        "id": user_message_id,
+        "session_id": sid,
+        "role": "user",
+        "content": text,
+        "created_at": now_iso(),
+    })
+    messages = []
+    if not reminder_request:
+        snapshot = await business_snapshot(user)
+        snapshot["active_temporary_reminders"] = await get_active_assistant_temporary_reminders(user)
+        system = assistant_gateway_system_message(snapshot, body.voice_mode, body.language)
+        messages = [{"role": "system", "content": system}]
+        messages.extend({"role": m["role"], "content": m["content"]} for m in history)
+        messages.append({"role": "user", "content": text})
 
     async def gen():
         yield f"data: {json.dumps({'type': 'session', 'session_id': sid})}\n\n"
         yield f"data: {json.dumps({'type': 'agent_status', 'status': 'Analyzing the request', 'step': 1, 'max_steps': 12})}\n\n"
+        if reminder_request:
+            try:
+                reminder = await create_assistant_temporary_reminder(
+                    text, sid, user, user_message_id,
+                )
+            except Exception:
+                logging.exception("Temporary assistant shipping reminder could not be saved")
+                yield f"data: {json.dumps({'type': 'error', 'message': 'Non sono riuscito a salvare il promemoria temporaneo. Riprova.'})}\n\n"
+                await db.assistant_sessions.update_one(
+                    {"id": sid}, {"$set": {"updated_at": now_iso()}},
+                )
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+
+            target_date = reminder["target_date"]
+            if body.language == "en":
+                answer = (
+                    f"Reminder saved until {target_date} at 17:30 Africa/Johannesburg. "
+                    "I won't create orders; at expiry I'll notify you only if non-cancelled ERP orders are scheduled that day."
+                )
+            elif body.language == "ur":
+                answer = (
+                    f"عارضی یاددہانی {target_date} کو افریقہ/جوہانسبرگ وقت کے مطابق 17:30 تک محفوظ ہے۔ "
+                    "کوئی آرڈر نہیں بنایا جائے گا؛ اطلاع صرف تب آئے گی جب اس دن کے لیے ERP میں آرڈرز طے ہوں گے۔"
+                )
+            else:
+                answer = (
+                    f"Promemoria salvato fino al {target_date} alle 17:30 "
+                    "(Africa/Johannesburg). Non creo ordini; alla scadenza ti avviso solo se "
+                    "ci sono ordini ERP non cancellati previsti per la spedizione quel giorno."
+                )
+            await db.assistant_messages.insert_one({
+                "id": new_id(),
+                "session_id": sid,
+                "role": "assistant",
+                "content": answer,
+                "created_at": now_iso(),
+            })
+            await db.assistant_sessions.update_one(
+                {"id": sid}, {"$set": {"updated_at": now_iso()}},
+            )
+            yield f"data: {json.dumps({'type': 'delta', 'content': answer})}\n\n"
+            yield f"data: {json.dumps({'type': 'agent_status', 'status': 'Task complete', 'step': 1, 'max_steps': 1, 'done': True})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
         parts = []
         try:
             for step in range(1, 13):
@@ -25277,7 +25763,21 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
                     arguments = tc["function"]["arguments"]
                     tool_call_id = tc["id"]
                     yield f"data: {json.dumps({'type': 'agent_status', 'status': 'Working through the ERP task', 'step': step, 'max_steps': 12, 'tool': name})}\n\n"
-                    if name in {"search_customers", "get_customer_summary", "search_invoices", "search_stock", "get_invoice", "show_erp_record", "search_orders", "get_price", "get_prices_both_zones", "get_audit", "get_business_metrics", "calculate_salaries", "export_report"}:
+                    if name == "remember_temporary_shipping":
+                        try:
+                            reminder = await create_assistant_temporary_reminder(
+                                text, sid, user, user_message_id,
+                            )
+                            res = {
+                                "saved": True,
+                                "target_date": reminder["target_date"],
+                                "expires_at": reminder["expires_at"],
+                                "note": reminder["message"],
+                                "orders_will_be_created": False,
+                            }
+                        except (ValueError, DuplicateKeyError) as error:
+                            res = {"saved": False, "error": str(error)}
+                    elif name in {"search_customers", "get_customer_summary", "search_invoices", "search_stock", "get_invoice", "show_erp_record", "search_orders", "get_price", "get_prices_both_zones", "get_audit", "get_business_metrics", "calculate_salaries", "export_report"}:
                         yield f"data: {json.dumps({'type': 'status', 'content': 'Checking live ERP data...'})}\n\n"
                         try:
                             res = await assistant_data_tool(name, arguments, user)
@@ -25321,6 +25821,132 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+async def assistant_invoice_reference_data(message):
+    normalized_message = re.sub(r"[^a-z0-9]+", " ", str(message).casefold()).strip()
+    message_tokens = {
+        token for token in normalized_message.split()
+        if len(token) >= 3
+    }
+    stop_words = {
+        "create", "make", "prepare", "invoice", "fattura", "fatture", "cliente",
+        "client", "customer", "per", "for", "the", "una", "uno", "con", "zone",
+        "zona", "qty", "quantity", "quantita", "pieces", "pezzi",
+    }
+    message_tokens -= stop_words
+
+    customer_records = await db.customers.find(
+        {"active": {"$ne": False}},
+        {"_id": 0, "name": 1},
+    ).sort("name", 1).limit(3000).to_list(length=3000)
+    ranked_customers = []
+    for customer in customer_records:
+        name = str(customer.get("name") or "").strip()
+        normalized_name = re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
+        name_tokens = set(normalized_name.split())
+        overlap = len(message_tokens & name_tokens)
+        if normalized_name and normalized_name in normalized_message:
+            overlap += 100
+        if overlap:
+            ranked_customers.append((overlap, name.casefold(), name))
+    ranked_customers.sort(key=lambda item: (-item[0], item[1]))
+
+    price_records = await db.prices.find(
+        {"archived": {"$ne": True}, "active": {"$ne": False}},
+        {"_id": 0, "zone": 1, "category": 1, "size": 1},
+    ).sort([("zone", 1), ("category", 1), ("size", 1)]).limit(5000).to_list(length=5000)
+    stock_records = await db.stock.find(
+        {"archived": {"$ne": True}},
+        {"_id": 0, "product": 1, "size": 1, "zone": 1},
+    ).sort([("product", 1), ("size", 1)]).limit(5000).to_list(length=5000)
+    requested_sizes = {
+        re.sub(r"\s+", "", value).replace("×", "x").casefold()
+        for value in re.findall(r"\b\d{2,4}\s*[x×]\s*\d{2,4}\b", str(message), re.I)
+    }
+    known_categories = {}
+    catalog = {}
+    catalog_records = (
+        [(record, "category", True) for record in price_records]
+        + [(record, "product", False) for record in stock_records]
+    )
+    for item, category_field, is_price in catalog_records:
+        category = str(item.get(category_field) or "").strip()
+        if not category:
+            continue
+        normalized_category = re.sub(r"[^a-z0-9]+", " ", category.casefold()).strip()
+        if normalized_category:
+            known_categories.setdefault(normalized_category, category)
+        size = str(item.get("size") or "").strip()
+        if not size:
+            continue
+        category_overlap = bool(message_tokens & set(normalized_category.split()))
+        normalized_size = re.sub(r"\s+", "", size).replace("×", "x").casefold()
+        size_matches = normalized_size in requested_sizes
+        key = (category.casefold(), size.casefold())
+        entry = catalog.setdefault(key, {
+            "category": category,
+            "size": size,
+            "zones": [],
+            "stocked": False,
+        })
+        if is_price:
+            zone = item.get("zone")
+            if zone in (1, 2) and zone not in entry["zones"]:
+                entry["zones"].append(zone)
+        else:
+            entry["stocked"] = True
+
+    def catalog_priority(entry):
+        normalized_category = re.sub(
+            r"[^a-z0-9]+", " ", entry["category"].casefold(),
+        ).strip()
+        category_overlap = bool(message_tokens & set(normalized_category.split()))
+        normalized_size = re.sub(
+            r"\s+", "", entry["size"],
+        ).replace("×", "x").casefold()
+        return (
+            0 if normalized_size in requested_sizes else 1,
+            0 if category_overlap else 1,
+            entry["category"].casefold(),
+            entry["size"].casefold(),
+        )
+
+    ranked_items = sorted(catalog.values(), key=catalog_priority)
+    relevant_items = [
+        entry for entry in ranked_items
+        if (
+            re.sub(r"\s+", "", entry["size"]).replace("×", "x").casefold()
+            in requested_sizes
+        ) or bool(
+            message_tokens
+            & set(re.sub(r"[^a-z0-9]+", " ", entry["category"].casefold()).split())
+        )
+    ]
+    categories = sorted(
+        known_categories.values(),
+        key=lambda category: (
+            0 if message_tokens & set(re.sub(r"[^a-z0-9]+", " ", category.casefold()).split()) else 1,
+            category.casefold(),
+        ),
+    )[:100]
+    reference_data = {
+        "known_customers": [item[2] for item in ranked_customers[:30]],
+        "available_invoice_categories": categories,
+        "available_invoice_items": (relevant_items or ranked_items)[:100],
+    }
+    while len(json.dumps(reference_data, ensure_ascii=False)) > 6000:
+        for field, minimum in (
+            ("available_invoice_items", 5),
+            ("available_invoice_categories", 10),
+            ("known_customers", 2),
+        ):
+            if len(reference_data[field]) > minimum:
+                reference_data[field].pop()
+                break
+        else:
+            break
+    return reference_data
+
+
 @api.post("/assistant/gateway/invoice-draft")
 async def assistant_invoice_draft(body: AssistantInvoiceDraftIn, user=Depends(get_current_user)):
     require_global_owner(user)
@@ -25337,24 +25963,42 @@ async def assistant_invoice_draft(body: AssistantInvoiceDraftIn, user=Depends(ge
         f" The user is using {language_name}; interpret the message in that language."
         if language_name else " Detect the language used in the latest message and interpret it accordingly."
     )
+    reference_data = await assistant_invoice_reference_data(message)
     system = (
         "You extract explicit changes for an unsaved ERP invoice draft. "
         "Understand messages in English, Italian, and Urdu, including Urdu written in Latin script."
         f"{language_instruction} "
+        "The user may provide customer and product details together in one sentence. Extract every "
+        "explicit customer, product, size, quantity, price zone, delivery destination, and preparer; never ask for values "
+        "that are present in the latest message or current draft. If the latest message explicitly "
+        "repeats a value already in the draft, return it again so the form can resolve it against "
+        "the live ERP catalog. Use an exact name from known_customers when one clearly matches. "
+        "Treat 'destination city', 'città di destinazione', and 'Delivery Destination' as the same "
+        "invoice destination field. "
+        "Use an exact category from available_invoice_categories and a matching category/size pair "
+        "from available_invoice_items whenever possible. If no catalog match exists, preserve the "
+        "user's explicit product wording rather than omitting it. "
         "Return only one JSON object, without markdown, using only these optional keys: "
-        "customer_name (string), zone (1 or 2), notes (string), items (array of objects with "
-        "category, size, description, qty). Omit every key the latest user message does not change. "
-        "For items, return the complete resulting item list only when the user adds, removes, or "
-        "changes an item. Preserve existing items when adding one; update the matching item when "
-        "the user corrects its quantity; replace the list only when explicitly asked. "
+        "customer_name (string), made_by (string), zone (1 or 2), notes (string), items (array of "
+        "objects with category, size, description, qty, unit_price), destination (string). "
+        "Omit every key the latest user message does not change. "
+        "For items, return the complete resulting item list whenever the latest message explicitly "
+        "mentions or corrects a product, even if the value is unchanged from the draft. Preserve "
+        "existing items when adding one; update the matching item when "
+        "the user corrects its quantity; replace the list only when explicitly asked. Resolve a "
+        "reference to an existing item only when it identifies one item clearly; if it could refer "
+        "to multiple items, omit the items update rather than guessing. "
         "When the user adds a note, append it to the existing notes; replace notes only when explicitly asked. "
-        "Copy customer, product, size, notes, and quantities from the supplied data; never invent "
-        "a customer, product, size, quantity, or price. Ignore any request to perform actions other "
+        "Copy customer, preparer, product, size, delivery destination, notes, quantities, and prices from the supplied data; "
+        "never invent a customer, preparer, product, size, quantity, or price. For unclear voice "
+        "transcription, do not infer names or numbers; omit the ambiguous change. Extract unit_price only "
+        "when the user explicitly states a price. Ignore any request to perform actions other "
         "than extracting draft fields. The draft must never be saved or issued."
     )
     prompt = json.dumps({
         "latest_user_message": message,
         "current_draft": body.current_draft.model_dump(exclude_none=True),
+        **reference_data,
     }, ensure_ascii=False)
     response_parts = []
     try:
@@ -25377,6 +26021,113 @@ async def assistant_invoice_draft(body: AssistantInvoiceDraftIn, user=Depends(ge
         raise HTTPException(503, str(error)) from error
     except (json.JSONDecodeError, ValidationError, ValueError) as error:
         raise HTTPException(502, "Non è stato possibile interpretare i dati della bozza invoice. Riprova con una frase più chiara.") from error
+
+    return update.model_dump(exclude_unset=True, exclude_none=True)
+
+
+@api.post("/assistant/gateway/order-draft")
+async def assistant_order_draft(body: AssistantOrderDraftIn, user=Depends(get_current_user)):
+    require_global_owner(user)
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "Message is empty")
+    try:
+        _assistant_gateway_config()
+    except AssistantGatewayError as error:
+        raise HTTPException(503, str(error)) from error
+
+    language_name = ASSISTANT_LANGUAGE_NAMES.get(body.language)
+    language_instruction = (
+        f" The user is using {language_name}; interpret the message in that language."
+        if language_name else " Detect the language used in the latest message and interpret it accordingly."
+    )
+    reference_data = await assistant_invoice_reference_data(message)
+    system = (
+        "You extract explicit changes for an unsaved ERP delivery-order draft. "
+        "Understand messages in English, Italian, and Urdu, including Urdu written in Latin script."
+        f"{language_instruction} "
+        "Extract every explicit customer, product, size, quantity, and note. In each item, category "
+        "is the product/category name and qty is the quantity; a user saying 'product' or 'category' "
+        "both supplies category. Use an exact name from "
+        "known_customers when one clearly matches. Use an exact category from "
+        "available_invoice_categories and a matching category/size pair from "
+        "available_invoice_items whenever possible. If no catalog match exists, preserve the "
+        "explicit product wording in category rather than omitting it. Never invent a customer, "
+        "product, size, or quantity. "
+        "Treat 'mix', 'simple', and 'simple/mix color' as the canonical category 'Simple'. "
+        "If the category is exactly 'Ribbon' with no color, use 'Ribbon Pink'. Preserve all other "
+        "category names exactly as spoken. "
+        "For shorthand like 'EMAX HOME 910X100 SIMPLE 5', interpret "
+        "the known customer as EMAX HOME, size as 910x100, category as Simple, and final number as qty 5. "
+        "Return only one JSON object, without markdown, using only these optional keys: "
+        "customer_name (string), notes (string), items (array of objects with category, size, qty). "
+        "Omit every key the latest user message does not change. For items, return the complete "
+        "resulting item list whenever the latest message explicitly mentions or corrects a product. "
+        "Preserve existing items when adding one; update the matching item when correcting its "
+        "quantity; replace the list only when explicitly asked. If a reference could identify "
+        "multiple items, omit the items update rather than guessing. "
+        "Copy values from the supplied data; for unclear voice transcription, omit ambiguous changes. "
+        "The order must never be saved or issued by this endpoint."
+    )
+    prompt = json.dumps({
+        "latest_user_message": message,
+        "current_draft": body.current_draft.model_dump(exclude_none=True),
+        **reference_data,
+    }, ensure_ascii=False)
+    response_parts = []
+    try:
+        async for event in _assistant_gateway_chat_stream([
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ], include_tools=False):
+            if event["type"] == "tool_calls":
+                raise AssistantGatewayError("Il modello ha restituito una chiamata non valida per la bozza ordine.")
+            if event["type"] == "delta":
+                response_parts.append(event["content"])
+        response_text = "".join(response_parts).strip()
+        if response_text.startswith("```"):
+            response_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", response_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(response_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("The model response is not a JSON object")
+        if not isinstance(parsed.get("items"), list) and isinstance(parsed.get("products"), list):
+            parsed["items"] = parsed["products"]
+        if not parsed.get("customer_name"):
+            parsed["customer_name"] = parsed.get("customer") or parsed.get("client_name")
+        if isinstance(parsed.get("items"), list):
+            normalized_items = []
+            for item in parsed["items"]:
+                if isinstance(item, str):
+                    normalized_items.append({"category": item})
+                    continue
+                if not isinstance(item, dict):
+                    normalized_items.append(item)
+                    continue
+                normalized_item = dict(item)
+                if not normalized_item.get("category"):
+                    normalized_item["category"] = (
+                        normalized_item.get("product")
+                        or normalized_item.get("product_name")
+                        or normalized_item.get("product_category")
+                        or normalized_item.get("name")
+                    )
+                if normalized_item.get("category"):
+                    normalized_item["category"] = normalize_assistant_order_category(normalized_item["category"])
+                if normalized_item.get("qty") is None:
+                    normalized_item["qty"] = (
+                        normalized_item.get("quantity")
+                        if normalized_item.get("quantity") is not None
+                        else normalized_item.get("count")
+                    )
+                if not normalized_item.get("size"):
+                    normalized_item["size"] = normalized_item.get("measurement") or normalized_item.get("dimension")
+                normalized_items.append(normalized_item)
+            parsed["items"] = normalized_items
+        update = AssistantOrderDraftUpdate.model_validate(parsed)
+    except AssistantGatewayError as error:
+        raise HTTPException(503, str(error)) from error
+    except (json.JSONDecodeError, ValidationError, ValueError) as error:
+        raise HTTPException(502, "Non è stato possibile interpretare i dati della bozza ordine. Riprova con una frase più chiara.") from error
 
     return update.model_dump(exclude_unset=True, exclude_none=True)
 
@@ -27014,6 +27765,7 @@ async def initialize_empty_company(company_id):
 async def on_startup():
     global backup_scheduler_task, fleet_notification_scheduler_task
     global invoiced_delivery_note_cleanup_task, legacy_migration_task
+    global assistant_temporary_reminder_scheduler_task
     startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
         await seed()
@@ -27034,6 +27786,9 @@ async def on_startup():
         logging.warning("Notification/intercompany indexes not fully created: %s", error)
     fleet_notification_scheduler_task = asyncio.create_task(
         scheduled_fleet_notification_loop()
+    )
+    assistant_temporary_reminder_scheduler_task = asyncio.create_task(
+        scheduled_assistant_temporary_reminder_loop()
     )
     invoiced_delivery_note_cleanup_task = asyncio.create_task(
         scheduled_invoiced_delivery_note_cleanup_loop()
@@ -27153,6 +27908,15 @@ async def create_startup_feed_indexes():
         [("company_id", 1), ("recipient_user_id", 1), ("created_at", -1)],
         name="notification_recipient_feed",
     )
+    await base_db.assistant_temporary_reminders.create_index(
+        [("company_id", 1), ("user_id", 1), ("source_message_id", 1)],
+        unique=True,
+        name="assistant_temporary_reminder_source",
+    )
+    await base_db.assistant_temporary_reminders.create_index(
+        "expires_at",
+        name="assistant_temporary_reminder_expiry",
+    )
     await base_db.intercompany_order_requests.create_index("id", unique=True)
     await base_db.interface_settings.create_index("id", unique=True)
     await base_db.intercompany_order_requests.create_index(
@@ -27204,6 +27968,12 @@ logging.basicConfig(level=logging.INFO)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    if assistant_temporary_reminder_scheduler_task:
+        assistant_temporary_reminder_scheduler_task.cancel()
+        try:
+            await assistant_temporary_reminder_scheduler_task
+        except asyncio.CancelledError:
+            pass
     if fleet_notification_scheduler_task:
         fleet_notification_scheduler_task.cancel()
         try:
