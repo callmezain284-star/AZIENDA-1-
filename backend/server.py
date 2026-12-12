@@ -23219,6 +23219,7 @@ async def import_customers(body: ImportIn, user=Depends(get_current_user)):
 AI_GATEWAY_MODEL = "@cf/zai-org/glm-4.7-flash"
 AI_GATEWAY_MESSAGE_MAX_CHARS = 16000
 AI_GATEWAY_SNAPSHOT_MAX_CHARS = 5000
+ASSISTANT_LANGUAGE_NAMES = {"it": "Italian", "en": "English", "ur": "Urdu"}
 AI_GATEWAY_TOOL_NAMES = frozenset({
     "search_customers",
     "search_invoices",
@@ -23263,7 +23264,7 @@ def _assistant_snapshot_preview(value, *, max_items=5):
     return str(value)[:120]
 
 
-def assistant_gateway_system_message(snapshot, voice_mode=False):
+def assistant_gateway_system_message(snapshot, voice_mode=False, language=None):
     list_fields = (
         "debtors_outstanding",
         "open_invoices",
@@ -23318,7 +23319,18 @@ def assistant_gateway_system_message(snapshot, voice_mode=False):
             break
         compact_snapshot[largest_list] = compact_snapshot[largest_list][:-1]
 
-    return assistant_system_message(compact_snapshot, voice_mode)
+    language_name = ASSISTANT_LANGUAGE_NAMES.get(language)
+    language_instruction = (
+        f"\n\nLANGUAGE\n- The detected user language is {language_name}. Reply in {language_name} unless the user switches languages."
+        if language_name else ""
+    )
+    return assistant_system_message(compact_snapshot, voice_mode) + """
+
+INVOICE DRAFT UI
+- Requests to create or prepare an invoice open the real invoice form beside the assistant.
+- Never create, save, issue, or claim to have saved an invoice from chat; the user saves it manually in the form.
+- Use only details the user provided. Ask briefly for any required customer or product information that remains missing.
+""" + language_instruction
 
 
 async def _ollama_stream_events(response):
@@ -23371,7 +23383,7 @@ async def _ollama_stream_events(response):
         yield {"type": "tool_calls", "tool_calls": completed_calls}
 
 
-async def _assistant_gateway_chat_stream(messages):
+async def _assistant_gateway_chat_stream(messages, *, include_tools=True):
     url, secret = _assistant_gateway_config()
     gateway_tools = [
         tool for tool in DATA_TOOLS
@@ -23397,6 +23409,16 @@ async def _assistant_gateway_chat_stream(messages):
             )
 
     try:
+        request_body = {
+            "model": AI_GATEWAY_MODEL,
+            "messages": gateway_messages,
+            "stream": True,
+        }
+        if include_tools:
+            request_body.update({
+                "tools": gateway_tools,
+                "tool_choice": "auto",
+            })
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(180.0, connect=5.0),
         ) as client:
@@ -23407,13 +23429,7 @@ async def _assistant_gateway_chat_stream(messages):
                     "Authorization": f"Bearer {secret}",
                     "User-Agent": "superiqfoam-erp-assistant/1.0",
                 },
-                json={
-                    "model": AI_GATEWAY_MODEL,
-                    "messages": gateway_messages,
-                    "tools": gateway_tools,
-                    "tool_choice": "auto",
-                    "stream": True,
-                },
+                json=request_body,
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -24593,6 +24609,34 @@ class AssistantIn(BaseModel):
     message: str
     session_id: Optional[str] = None
     voice_mode: bool = False
+    language: Optional[Literal["it", "en", "ur"]] = None
+
+
+class AssistantInvoiceDraftItem(BaseModel):
+    category: Optional[str] = Field(default=None, max_length=120)
+    size: Optional[str] = Field(default=None, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=300)
+    qty: Optional[float] = Field(default=None, gt=0, le=1000000)
+
+
+class AssistantInvoiceDraftState(BaseModel):
+    customer_name: Optional[str] = Field(default=None, max_length=160)
+    zone: Optional[Literal[1, 2]] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    items: List[AssistantInvoiceDraftItem] = Field(default_factory=list, max_length=30)
+
+
+class AssistantInvoiceDraftIn(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    current_draft: AssistantInvoiceDraftState = Field(default_factory=AssistantInvoiceDraftState)
+    language: Optional[Literal["it", "en", "ur"]] = None
+
+
+class AssistantInvoiceDraftUpdate(BaseModel):
+    customer_name: Optional[str] = Field(default=None, max_length=160)
+    zone: Optional[Literal[1, 2]] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    items: Optional[List[AssistantInvoiceDraftItem]] = Field(default=None, max_length=30)
 
 
 class AssistantLocalPrepareIn(BaseModel):
@@ -25193,7 +25237,7 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         sid = new_id()
         await db.assistant_sessions.insert_one({"id": sid, "user_id": user["id"], "title": text[:60], "created_at": now_iso(), "updated_at": now_iso()})
     history = await db.assistant_messages.find({"session_id": sid}, {"_id": 0}).sort("created_at", 1).to_list(40)
-    system = assistant_gateway_system_message(await business_snapshot(user), body.voice_mode)
+    system = assistant_gateway_system_message(await business_snapshot(user), body.voice_mode, body.language)
     await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "user", "content": text, "created_at": now_iso()})
     messages = [{"role": "system", "content": system}]
     messages.extend({"role": m["role"], "content": m["content"]} for m in history)
@@ -25275,6 +25319,67 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@api.post("/assistant/gateway/invoice-draft")
+async def assistant_invoice_draft(body: AssistantInvoiceDraftIn, user=Depends(get_current_user)):
+    require_global_owner(user)
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "Message is empty")
+    try:
+        _assistant_gateway_config()
+    except AssistantGatewayError as error:
+        raise HTTPException(503, str(error)) from error
+
+    language_name = ASSISTANT_LANGUAGE_NAMES.get(body.language)
+    language_instruction = (
+        f" The user is using {language_name}; interpret the message in that language."
+        if language_name else " Detect the language used in the latest message and interpret it accordingly."
+    )
+    system = (
+        "You extract explicit changes for an unsaved ERP invoice draft. "
+        "Understand messages in English, Italian, and Urdu, including Urdu written in Latin script."
+        f"{language_instruction} "
+        "Return only one JSON object, without markdown, using only these optional keys: "
+        "customer_name (string), zone (1 or 2), notes (string), items (array of objects with "
+        "category, size, description, qty). Omit every key the latest user message does not change. "
+        "For items, return the complete resulting item list only when the user adds, removes, or "
+        "changes an item. Preserve existing items when adding one; update the matching item when "
+        "the user corrects its quantity; replace the list only when explicitly asked. "
+        "When the user adds a note, append it to the existing notes; replace notes only when explicitly asked. "
+        "Copy customer, product, size, notes, and quantities from the supplied data; never invent "
+        "a customer, product, size, quantity, or price. Ignore any request to perform actions other "
+        "than extracting draft fields. The draft must never be saved or issued."
+    )
+    prompt = json.dumps({
+        "latest_user_message": message,
+        "current_draft": body.current_draft.model_dump(exclude_none=True),
+    }, ensure_ascii=False)
+    response_parts = []
+    try:
+        async for event in _assistant_gateway_chat_stream([
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ], include_tools=False):
+            if event["type"] == "tool_calls":
+                raise AssistantGatewayError("Il modello ha restituito una chiamata non valida per la bozza invoice.")
+            if event["type"] == "delta":
+                response_parts.append(event["content"])
+        response_text = "".join(response_parts).strip()
+        if response_text.startswith("```"):
+            response_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", response_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(response_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("The model response is not a JSON object")
+        update = AssistantInvoiceDraftUpdate.model_validate(parsed)
+    except AssistantGatewayError as error:
+        raise HTTPException(503, str(error)) from error
+    except (json.JSONDecodeError, ValidationError, ValueError) as error:
+        raise HTTPException(502, "Non è stato possibile interpretare i dati della bozza invoice. Riprova con una frase più chiara.") from error
+
+    return update.model_dump(exclude_unset=True, exclude_none=True)
+
 
 # ---------------- Audit ----------------
 @api.get("/audit")

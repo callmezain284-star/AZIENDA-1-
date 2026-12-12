@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { API_BASE_URL, api, apiError, invalidateGetCache } from "@/lib/api";
 import { activeAuthToken } from "@/lib/activeAuthToken.mjs";
 import { fmtDate, fmtDateTime, fmtMoney } from "@/lib/format";
-import { Card, Btn, PageHeader } from "@/components/common";
+import { Card, Btn, Modal, PageHeader } from "@/components/common";
 import { InvoiceDocument } from "@/components/InvoiceDocument";
+import InvoiceEditor from "@/pages/InvoiceEditor";
 import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle, Square } from "lucide-react";
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { downloadAssistantReportPdf } from "@/lib/assistantReportPdf.mjs";
+import {
+  detectAssistantLanguage,
+  isAssistantInvoiceDraftRequest,
+} from "@/lib/assistantInvoiceDraft.mjs";
 import {
   detectAssistantFastPath,
   formatAssistantFastPathResult,
@@ -29,10 +34,20 @@ const AGENT_SKILLS = [
 ];
 
 const VOICE_PREFERENCES_KEY = "assistant-voice-preferences";
-const DEFAULT_VOICE_PREFERENCES = { voiceURI: "", rate: 0.94, pitch: 1.02, volume: 1 };
+const VOICE_LANGUAGES = {
+  it: { tag: "it-IT", prefix: "it", label: "Italiano" },
+  en: { tag: "en-US", prefix: "en", label: "English" },
+  ur: { tag: "ur-PK", prefix: "ur", label: "اردو (Urdu)" },
+};
+const VOICE_CONFIRMATION_PROMPTS = {
+  it: { pending: "Azione pronta. Dì conferma oppure annulla.", confirmed: "Confermato.", cancelled: "Azione annullata." },
+  en: { pending: "Action ready. Say confirm or cancel.", confirmed: "Confirmed.", cancelled: "Action cancelled." },
+  ur: { pending: "عمل تیار ہے۔ تصدیق یا منسوخ کہیں۔", confirmed: "تصدیق ہو گئی۔", cancelled: "عمل منسوخ کر دیا گیا۔" },
+};
+const DEFAULT_VOICE_PREFERENCES = { voiceURI: "", recognitionLanguage: "it-IT", rate: 0.94, pitch: 1.02, volume: 1 };
 const MAX_LOCAL_TOOL_ROUNDS = 2;
 
-async function streamBackendAssistant({ message, sessionId, voiceMode, onEvent, signal }) {
+async function streamBackendAssistant({ message, sessionId, voiceMode, language, onEvent, signal }) {
   const token = activeAuthToken(window.localStorage, window.sessionStorage);
   let response;
   try {
@@ -43,7 +58,7 @@ async function streamBackendAssistant({ message, sessionId, voiceMode, onEvent, 
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       signal,
-      body: JSON.stringify({ message, session_id: sessionId, voice_mode: voiceMode }),
+      body: JSON.stringify({ message, session_id: sessionId, voice_mode: voiceMode, language }),
     });
   } catch (error) {
     if (error?.name === "AbortError") throw error;
@@ -88,10 +103,12 @@ async function streamBackendAssistant({ message, sessionId, voiceMode, onEvent, 
   if (buffer.trim()) processEvent(buffer);
 }
 
-function scoreItalianVoice(voice) {
+function scoreSpeechVoice(voice, languageTag) {
   const language = String(voice.lang || "").toLowerCase();
   const name = String(voice.name || "").toLowerCase();
-  let score = language === "it-it" ? 100 : language.startsWith("it") ? 70 : -100;
+  const languagePrefix = languageTag.slice(0, 2).toLowerCase();
+  let score = language.startsWith(languagePrefix) ? 70 : -100;
+  if (language === languageTag.toLowerCase()) score += 30;
   if (/\b(natural|neural|premium|enhanced|siri)\b/.test(name)) score += 35;
   if (/\b(apple|google|microsoft)\b/.test(name)) score += 12;
   if (/\b(compact|low quality|desktop)\b/.test(name)) score -= 20;
@@ -99,10 +116,11 @@ function scoreItalianVoice(voice) {
   return score;
 }
 
-function preferredItalianVoice(voices) {
+function preferredSpeechVoice(voices, languageTag) {
+  const languagePrefix = languageTag.slice(0, 2).toLowerCase();
   return voices
-    .filter((voice) => String(voice.lang || "").toLowerCase().startsWith("it"))
-    .sort((first, second) => scoreItalianVoice(second) - scoreItalianVoice(first))[0] || null;
+    .filter((voice) => String(voice.lang || "").toLowerCase().startsWith(languagePrefix))
+    .sort((first, second) => scoreSpeechVoice(second, languageTag) - scoreSpeechVoice(first, languageTag))[0] || null;
 }
 
 function InlineContent({ text }) {
@@ -650,7 +668,11 @@ export default function Assistant() {
   const [voiceError, setVoiceError] = useState("");
   const [voiceSpeaking, setVoiceSpeaking] = useState(false);
   const [voiceRecord, setVoiceRecord] = useState(null);
-  const [italianVoices, setItalianVoices] = useState([]);
+  const [invoiceDraftOpen, setInvoiceDraftOpen] = useState(false);
+  const [invoiceDraftProcessing, setInvoiceDraftProcessing] = useState(false);
+  const [invoiceDraftCommand, setInvoiceDraftCommand] = useState(null);
+  const [invoiceDraftSnapshot, setInvoiceDraftSnapshot] = useState(null);
+  const [speechVoices, setSpeechVoices] = useState([]);
   const [voicePreferences, setVoicePreferences] = useState(DEFAULT_VOICE_PREFERENCES);
   const [voicePreferencesLoaded, setVoicePreferencesLoaded] = useState(false);
   const endRef = useRef(null);
@@ -664,10 +686,18 @@ export default function Assistant() {
   const voiceSpeakingRef = useRef(false);
   const busyRef = useRef(false);
   const voiceErrorRef = useRef("");
+  const responseLanguageRef = useRef("it");
   const sendGenerationRef = useRef(0);
   const generationAbortRef = useRef(null);
+  const invoiceDraftAbortRef = useRef(null);
+  const invoiceDraftSnapshotRef = useRef(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const updateInvoiceDraftSnapshot = useCallback((draft) => {
+    const snapshot = draft ? { ...draft, items: (draft.items || []).map((item) => ({ ...item })) } : null;
+    invoiceDraftSnapshotRef.current = snapshot;
+    setInvoiceDraftSnapshot(snapshot);
+  }, []);
 
   const loadSessions = ({ showLoading = true } = {}) => loadListRequest({
     request: () => api.get("/assistant/sessions"),
@@ -683,6 +713,9 @@ export default function Assistant() {
       const saved = JSON.parse(window.localStorage.getItem(VOICE_PREFERENCES_KEY) || "{}");
       setVoicePreferences({
         voiceURI: typeof saved.voiceURI === "string" ? saved.voiceURI : DEFAULT_VOICE_PREFERENCES.voiceURI,
+        recognitionLanguage: ["it-IT", "en-US", "ur-PK"].includes(saved.recognitionLanguage)
+          ? saved.recognitionLanguage
+          : DEFAULT_VOICE_PREFERENCES.recognitionLanguage,
         rate: Number.isFinite(saved.rate) ? Math.min(1.3, Math.max(0.7, saved.rate)) : DEFAULT_VOICE_PREFERENCES.rate,
         pitch: Number.isFinite(saved.pitch) ? Math.min(1.4, Math.max(0.7, saved.pitch)) : DEFAULT_VOICE_PREFERENCES.pitch,
         volume: Number.isFinite(saved.volume) ? Math.min(1, Math.max(0, saved.volume)) : DEFAULT_VOICE_PREFERENCES.volume,
@@ -706,10 +739,7 @@ export default function Assistant() {
   useEffect(() => {
     if (!("speechSynthesis" in window)) return undefined;
     const refreshVoices = () => {
-      const voices = window.speechSynthesis.getVoices()
-        .filter((voice) => String(voice.lang || "").toLowerCase().startsWith("it"))
-        .sort((first, second) => scoreItalianVoice(second) - scoreItalianVoice(first));
-      setItalianVoices(voices);
+      setSpeechVoices(window.speechSynthesis.getVoices());
     };
     refreshVoices();
     window.speechSynthesis.addEventListener?.("voiceschanged", refreshVoices);
@@ -719,14 +749,19 @@ export default function Assistant() {
   }, []);
 
   useEffect(() => {
-    if (!voicePreferencesLoaded || !italianVoices.length) return;
-    if (!italianVoices.some((voice) => voice.voiceURI === voicePreferences.voiceURI)) {
+    if (!voicePreferencesLoaded || !speechVoices.length) return;
+    const language = voicePreferences.recognitionLanguage;
+    const matchingVoice = speechVoices.some((voice) =>
+      voice.voiceURI === voicePreferences.voiceURI
+      && String(voice.lang || "").toLowerCase().startsWith(language.slice(0, 2).toLowerCase())
+    );
+    if (!matchingVoice) {
       setVoicePreferences((current) => ({
         ...current,
-        voiceURI: preferredItalianVoice(italianVoices)?.voiceURI || "",
+        voiceURI: preferredSpeechVoice(speechVoices, language)?.voiceURI || "",
       }));
     }
-  }, [italianVoices, voicePreferences.voiceURI, voicePreferencesLoaded]);
+  }, [speechVoices, voicePreferences.recognitionLanguage, voicePreferences.voiceURI, voicePreferencesLoaded]);
 
   useEffect(() => {
     voiceModeRef.current = voiceMode;
@@ -749,7 +784,7 @@ export default function Assistant() {
       voiceErrorRef.current = "initialization-failed";
       return undefined;
     }
-    recognition.lang = "it-IT";
+    recognition.lang = voicePreferences.recognitionLanguage;
     recognition.continuous = true;
     recognition.interimResults = true;
     let disposed = false;
@@ -819,7 +854,7 @@ export default function Assistant() {
       if (recognitionRef.current === recognition) recognitionRef.current = null;
       if (startRecognitionRef.current === startListening) startRecognitionRef.current = null;
     };
-  }, [voiceMode]);
+  }, [voiceMode, voicePreferences.recognitionLanguage]);
 
   useEffect(() => {
     if (!voiceMode || busy || voiceSpeaking || voiceError) return undefined;
@@ -865,9 +900,13 @@ export default function Assistant() {
         }
       }
       const utterance = new SpeechSynthesisUtterance(cleanText);
-      utterance.lang = "it-IT";
-      const voice = italianVoices.find((option) => option.voiceURI === voicePreferences.voiceURI)
-        || preferredItalianVoice(italianVoices);
+      const responseLanguage = VOICE_LANGUAGES[responseLanguageRef.current] || VOICE_LANGUAGES.en;
+      utterance.lang = responseLanguage.tag;
+      const selectedVoice = speechVoices.find((option) =>
+        option.voiceURI === voicePreferences.voiceURI
+        && String(option.lang || "").toLowerCase().startsWith(responseLanguage.prefix)
+      );
+      const voice = selectedVoice || preferredSpeechVoice(speechVoices, responseLanguage.tag);
       if (voice) utterance.voice = voice;
       utterance.rate = voicePreferences.rate;
       utterance.pitch = voicePreferences.pitch;
@@ -897,12 +936,20 @@ export default function Assistant() {
     window.setTimeout(() => startRecognitionRef.current?.(), 350);
   };
 
+  const closeInvoiceDraft = () => {
+    invoiceDraftAbortRef.current?.abort();
+    setInvoiceDraftProcessing(false);
+    setInvoiceDraftOpen(false);
+    setInvoiceDraftCommand(null);
+    updateInvoiceDraftSnapshot(null);
+  };
   const openVoiceMode = () => {
     voiceErrorRef.current = "";
     voiceModeRef.current = true;
     setVoiceError("");
     setVoiceStatus("ready");
     setVoiceRecord(null);
+    setInvoiceDraftCommand(null);
     setVoiceMode(true);
   };
   const closeVoiceMode = () => {
@@ -920,6 +967,7 @@ export default function Assistant() {
     setVoiceSpeaking(false);
     setVoiceError("");
     setVoiceStatus("ready");
+    setInvoiceDraftCommand(null);
     setVoiceMode(false);
   };
 
@@ -935,7 +983,10 @@ export default function Assistant() {
         : message));
       toast.success("ERP action confirmed");
       await loadSessions({ showLoading: false });
-      if (speakResult) await speakText(`Confermato: ${result.summary}`);
+      if (speakResult) {
+        const language = VOICE_CONFIRMATION_PROMPTS[responseLanguageRef.current] || VOICE_CONFIRMATION_PROMPTS.en;
+        await speakText(`${language.confirmed} ${result.summary}`);
+      }
     } catch (error) {
       toast.error(apiError(error));
       if (speakResult) await speakText(`Non sono riuscito a confermare l'azione. ${apiError(error)}`);
@@ -948,7 +999,10 @@ export default function Assistant() {
         ? { ...message, content: `${message.content}\n\nCancelled.`, pendingAction: null }
         : message));
       toast.success("ERP action cancelled");
-      if (speakResult) await speakText("Azione annullata.");
+      if (speakResult) {
+        const language = VOICE_CONFIRMATION_PROMPTS[responseLanguageRef.current] || VOICE_CONFIRMATION_PROMPTS.en;
+        await speakText(language.cancelled);
+      }
     } catch (error) {
       toast.error(apiError(error));
       if (speakResult) await speakText(`Non sono riuscito ad annullare l'azione. ${apiError(error)}`);
@@ -970,6 +1024,16 @@ export default function Assistant() {
   const send = async (text, { voice = false } = {}) => {
     const msg = (text ?? input).trim();
     if (!msg || busyRef.current) return;
+    const language = detectAssistantLanguage(msg);
+    responseLanguageRef.current = language;
+    const createsInvoiceDraft = isAssistantInvoiceDraftRequest(msg);
+    const invoiceDraftFlow = invoiceDraftOpen || createsInvoiceDraft;
+    if (createsInvoiceDraft) {
+      setInvoiceDraftOpen(true);
+      setInvoiceDraftSnapshot(null);
+      invoiceDraftSnapshotRef.current = null;
+      setInvoiceDraftCommand(null);
+    }
     const requestId = sendGenerationRef.current + 1;
     const controller = new AbortController();
     sendGenerationRef.current = requestId;
@@ -986,9 +1050,48 @@ export default function Assistant() {
     let pendingActionSummary = "";
     let preparedSessionId = null;
     let assistantReply = "";
+    let invoiceDraftRequest = null;
     try {
       invalidateGetCache();
-      const fastPath = detectAssistantFastPath(msg);
+      const fastPath = createsInvoiceDraft ? null : detectAssistantFastPath(msg);
+      if (invoiceDraftFlow && !fastPath) {
+        const draftController = new AbortController();
+        invoiceDraftAbortRef.current = draftController;
+        const currentDraft = invoiceDraftSnapshotRef.current || {};
+        const draftForExtraction = {
+          customer_name: currentDraft.customer_name || null,
+          zone: currentDraft.zone === 1 || currentDraft.zone === 2 ? currentDraft.zone : null,
+          notes: currentDraft.notes || null,
+          items: (currentDraft.items || [])
+            .filter((item) => (item.category && item.size) || item.description)
+            .map(({ category, size, description, qty }) => ({
+              category: category || null,
+              size: size || null,
+              description: description || null,
+              qty: Number(qty) > 0 ? Number(qty) : null,
+            })),
+        };
+        setInvoiceDraftProcessing(true);
+        invoiceDraftRequest = api.postUncached(
+          "/assistant/gateway/invoice-draft",
+          { message: msg, current_draft: draftForExtraction, language },
+          { signal: draftController.signal },
+        )
+          .then((update) => {
+            if (Object.keys(update || {}).length) {
+              setInvoiceDraftCommand({ revision: requestId, update });
+            }
+          })
+          .catch((error) => {
+            if (error?.name !== "CanceledError" && error?.code !== "ERR_CANCELED") {
+              toast.error(`Non sono riuscito ad aggiornare la bozza invoice: ${apiError(error)}`);
+            }
+          })
+          .finally(() => {
+            if (invoiceDraftAbortRef.current === draftController) invoiceDraftAbortRef.current = null;
+            setInvoiceDraftProcessing(false);
+          });
+      }
       let prepared;
       let fastToolResult;
       if (fastPath) {
@@ -1113,6 +1216,7 @@ export default function Assistant() {
           message: msg,
           sessionId: sid,
           voiceMode: voice,
+          language,
           signal: controller.signal,
           onEvent: (event) => {
             if (event.type === "session") {
@@ -1148,6 +1252,7 @@ export default function Assistant() {
           content: assistantReply,
         });
       }
+      if (invoiceDraftRequest) await invoiceDraftRequest;
       setAgentStatus({ status: "Task complete", step: MAX_LOCAL_TOOL_ROUNDS, maxSteps: MAX_LOCAL_TOOL_ROUNDS, done: true });
       void loadSessions({ showLoading: false });
       if (voice && voiceModeRef.current) {
@@ -1155,7 +1260,8 @@ export default function Assistant() {
         setBusy(false);
         const voiceParts = [spokenReply.trim()];
         if (pendingActionSummary) {
-          voiceParts.push("Azione pronta. Dì conferma oppure annulla.");
+          const prompts = VOICE_CONFIRMATION_PROMPTS[language] || VOICE_CONFIRMATION_PROMPTS.en;
+          voiceParts.push(prompts.pending);
         }
         await speakText(voiceParts.filter(Boolean).join(" "));
       }
@@ -1192,6 +1298,7 @@ export default function Assistant() {
 
   const stopGeneration = () => {
     generationAbortRef.current?.abort();
+    invoiceDraftAbortRef.current?.abort();
   };
 
   const handleVoiceTranscript = async (transcript) => {
@@ -1204,8 +1311,8 @@ export default function Assistant() {
       .replace(/\s+/g, " ");
     const pending = [...messagesRef.current].reverse().find((message) => message.pendingAction)?.pendingAction;
     if (pending) {
-      const approve = new Set(["si", "conferma", "confermo", "approva", "approvo", "procedi", "esegui", "yes", "confirm", "approve", "go ahead"]);
-      const cancel = new Set(["no", "annulla", "annullo", "cancella", "rifiuta", "cancel", "stop", "non confermo"]);
+      const approve = new Set(["si", "conferma", "confermo", "approva", "approvo", "procedi", "esegui", "yes", "confirm", "approve", "go ahead", "haan", "ji", "منظور", "ہاں", "جی", "تصدیق"]);
+      const cancel = new Set(["no", "annulla", "annullo", "cancella", "rifiuta", "cancel", "stop", "non confermo", "nahi", "nahin", "nahi karo", "نہیں", "منسوخ", "رد"]);
       if (approve.has(normalized)) {
         busyRef.current = true;
         setBusy(true);
@@ -1241,13 +1348,19 @@ export default function Assistant() {
     speaking: "Sto rispondendo...",
     error: "Modalità vocale non disponibile.",
   }[voiceStatus] || "Modalità vocale attiva.");
+  const inputLanguage = Object.values(VOICE_LANGUAGES)
+    .find((language) => language.tag === voicePreferences.recognitionLanguage) || VOICE_LANGUAGES.it;
+  const inputLanguageVoices = speechVoices.filter((voice) =>
+    String(voice.lang || "").toLowerCase().startsWith(inputLanguage.prefix)
+  );
   const hasPendingVoiceAction = messages.some((message) => message.pendingAction);
+  const hasVoiceSidePanel = !!voiceRecord || invoiceDraftOpen;
 
   return (
-    <div className="mx-auto w-full max-w-7xl">
+    <div className={`mx-auto w-full ${invoiceDraftOpen ? "max-w-[1600px]" : "max-w-7xl"}`}>
       <PageHeader title="AI Business Agent" subtitle="Local Ollama · Live ERP data · Confirmed actions" />
-      <div className="grid h-[min(760px,calc(100dvh-13rem))] min-h-[420px] w-full grid-cols-1 gap-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
-        <div className="hidden min-h-0 lg:block"><SessionList
+      <div className={`grid h-[min(760px,calc(100dvh-13rem))] min-h-[420px] w-full grid-cols-1 gap-4 ${invoiceDraftOpen ? "xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]" : "lg:grid-cols-[15rem_minmax(0,1fr)]"}`}>
+        {!invoiceDraftOpen && <div className="hidden min-h-0 lg:block"><SessionList
           sessions={sessionsRequest.items}
           loading={sessionsRequest.loading}
           error={sessionsRequest.error}
@@ -1256,7 +1369,7 @@ export default function Assistant() {
           onNew={() => { setSid(null); setMessages([]); }}
           onDelete={remove}
           onRetry={() => { void loadSessions(); }}
-        /></div>
+        /></div>}
         <Card className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-slate-50/60">
           {busy && agentStatus && (
             <div className="flex items-center gap-3 border-b border-border bg-white px-4 py-2.5" role="status" aria-live="polite">
@@ -1308,16 +1421,37 @@ export default function Assistant() {
             <Btn type="submit" disabled={busy || !input.trim()} data-testid="chat-send-btn"><Send size={16} /> {busy ? "..." : "Send"}</Btn>
           </form>
         </Card>
+        {invoiceDraftOpen && !voiceMode && (
+          <Card className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-white" data-testid="assistant-invoice-draft-panel">
+            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3">
+              <div>
+                <h2 className="font-bold text-slate-800">Bozza invoice</h2>
+                <p className="text-xs text-slate-500">Non viene salvata finché non premi il pulsante nella form.</p>
+              </div>
+              <Btn type="button" variant="outline" className="px-2.5" onClick={closeInvoiceDraft} aria-label="Close invoice draft">
+                <X size={15} />
+              </Btn>
+            </header>
+            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+              <InvoiceEditor
+                embedded
+                initialAssistantDraft={invoiceDraftSnapshot}
+                assistantDraftCommand={invoiceDraftCommand}
+                onAssistantDraftChange={updateInvoiceDraftSnapshot}
+              />
+            </div>
+          </Card>
+        )}
       </div>
       {voiceMode && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 p-4"
+          className={`fixed inset-0 ${invoiceDraftProcessing ? "z-[40]" : "z-[100]"} flex items-center justify-center bg-slate-950/60 p-4`}
           role="dialog"
           aria-modal="true"
           aria-labelledby="assistant-voice-title"
           data-testid="assistant-voice-dialog"
         >
-          <div className={`relative flex h-[min(90vh,780px)] w-full ${voiceRecord ? "max-w-6xl" : "max-w-xl"} flex-col overflow-hidden rounded-3xl border border-cyan-300/20 bg-[#07111c] text-center text-white shadow-[0_0_80px_rgba(27,190,255,0.2)] md:flex-row md:text-left`}>
+          <div className={`relative flex h-[min(90vh,780px)] w-full ${hasVoiceSidePanel ? "max-w-[1500px]" : "max-w-xl"} flex-col overflow-hidden rounded-3xl border border-cyan-300/20 bg-[#07111c] text-center text-white shadow-[0_0_80px_rgba(27,190,255,0.2)] md:flex-row md:text-left`}>
             <button
               type="button"
               onClick={closeVoiceMode}
@@ -1327,7 +1461,7 @@ export default function Assistant() {
             >
               <X size={20} />
             </button>
-            <section className={`flex shrink-0 flex-col items-center justify-center border-b border-cyan-300/10 px-6 py-5 md:border-b-0 md:border-r ${voiceRecord ? "md:w-[38%]" : "w-full"}`}>
+            <section className={`flex shrink-0 flex-col items-center justify-center border-b border-cyan-300/10 px-6 py-5 md:border-b-0 md:border-r ${hasVoiceSidePanel ? "md:w-[38%]" : "w-full"}`}>
               <div className="mb-1 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.3em] text-cyan-200/75">
                 <span className="h-1.5 w-1.5 rounded-full bg-cyan-300 shadow-[0_0_12px_#67e8f9]" />
                 AI business agent
@@ -1359,9 +1493,26 @@ export default function Assistant() {
               <details className="mt-4 w-full max-w-sm rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-left">
                 <summary className="cursor-pointer text-xs font-semibold text-cyan-100">Personalizza la voce</summary>
                 <div className="mt-3 space-y-3">
-                  {italianVoices.length > 1 ? (
+                  <label className="block text-xs text-slate-300">
+                    Lingua di ascolto
+                    <select
+                      value={voicePreferences.recognitionLanguage}
+                      onChange={(event) => setVoicePreferences((current) => ({
+                        ...current,
+                        recognitionLanguage: event.target.value,
+                      }))}
+                      disabled={voiceSpeaking}
+                      className="mt-1 w-full rounded-lg border border-white/15 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:ring-2 focus:ring-cyan-300/50"
+                      data-testid="assistant-voice-language"
+                    >
+                      {Object.values(VOICE_LANGUAGES).map((language) => (
+                        <option key={language.tag} value={language.tag}>{language.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {inputLanguageVoices.length > 1 ? (
                     <label className="block text-xs text-slate-300">
-                      Voce italiana
+                      Voce {inputLanguage.label}
                       <select
                         value={voicePreferences.voiceURI}
                         onChange={(event) => setVoicePreferences((current) => ({ ...current, voiceURI: event.target.value }))}
@@ -1369,15 +1520,17 @@ export default function Assistant() {
                         className="mt-1 w-full rounded-lg border border-white/15 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:ring-2 focus:ring-cyan-300/50"
                         data-testid="assistant-voice-selection"
                       >
-                        {italianVoices.map((voice) => (
+                        {inputLanguageVoices.map((voice) => (
                           <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name} · {voice.lang}</option>
                         ))}
                       </select>
                     </label>
-                  ) : italianVoices.length === 1 ? (
-                    <p className="text-xs text-slate-300">Voce: {italianVoices[0].name} · {italianVoices[0].lang}</p>
+                  ) : inputLanguageVoices.length === 1 ? (
+                    <p className="text-xs text-slate-300">Voce: {inputLanguageVoices[0].name} · {inputLanguageVoices[0].lang}</p>
                   ) : (
-                    <p className="text-xs text-slate-400">Nessuna voce italiana installata nel browser o nel sistema.</p>
+                    <p className="text-xs text-slate-400">
+                      Nessuna voce {inputLanguage.label} installata. La risposta vocale potrebbe non essere disponibile.
+                    </p>
                   )}
                   <label className="block text-xs text-slate-300">
                     Velocità <span className="float-right tabular-nums">{voicePreferences.rate.toFixed(2)}×</span>
@@ -1431,12 +1584,29 @@ export default function Assistant() {
                 <X size={16} /> Chiudi
               </Btn>
             </section>
-            {voiceRecord && (
+            {invoiceDraftOpen ? (
+              <section className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-white p-3 text-left sm:p-5" aria-label="Invoice draft form">
+                <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-cyan-100 bg-cyan-50 px-3 py-2">
+                  <div>
+                    <p className="font-bold text-slate-800">Bozza invoice</p>
+                    <p className="text-xs text-slate-600">Non viene salvata finché non premi il pulsante nella form.</p>
+                  </div>
+                  <Btn type="button" variant="outline" className="px-2.5" onClick={closeInvoiceDraft} aria-label="Close invoice draft">
+                    <X size={15} />
+                  </Btn>
+                </div>
+                <InvoiceEditor
+                  embedded
+                  initialAssistantDraft={invoiceDraftSnapshot}
+                  assistantDraftCommand={invoiceDraftCommand}
+                  onAssistantDraftChange={updateInvoiceDraftSnapshot}
+                />
+              </section>
+            ) : voiceRecord ? (
               <section className="min-h-0 min-w-0 flex-1 p-3 text-left sm:p-5" aria-label="ERP record shown by voice assistant">
                 <ErpRecordPreview result={voiceRecord} />
               </section>
-            )}
-            {!voiceRecord && (
+            ) : (
               <aside className="hidden flex-1 flex-col justify-end p-8 text-left md:flex">
                 <p className="text-xs font-semibold uppercase tracking-[0.2em] text-cyan-200/60">Ready</p>
                 <p className="mt-2 max-w-sm text-lg leading-relaxed text-slate-200">
@@ -1448,6 +1618,17 @@ export default function Assistant() {
           </div>
         </div>
       )}
+      <Modal
+        open={invoiceDraftProcessing}
+        onClose={stopGeneration}
+        title="Aggiornamento bozza invoice"
+      >
+        <div className="flex flex-col items-center gap-4 py-4 text-center">
+          <LoaderCircle size={32} className="animate-spin text-primary" aria-hidden="true" />
+          <p className="text-sm text-slate-600">Sto interpretando i dettagli e aggiornando la form. La fattura non verrà salvata automaticamente.</p>
+          <Btn type="button" variant="outline" onClick={stopGeneration}>Interrompi</Btn>
+        </div>
+      </Modal>
     </div>
   );
 }
