@@ -23217,6 +23217,8 @@ async def import_customers(body: ImportIn, user=Depends(get_current_user)):
 
 # ---------------- AI Business Assistant ----------------
 AI_GATEWAY_MODEL = "@cf/zai-org/glm-4.7-flash"
+AI_GATEWAY_MESSAGE_MAX_CHARS = 16000
+AI_GATEWAY_SNAPSHOT_MAX_CHARS = 5000
 AI_GATEWAY_TOOL_NAMES = frozenset({
     "search_customers",
     "search_invoices",
@@ -23244,6 +23246,79 @@ def _assistant_gateway_config():
     if not url.startswith("https://"):
         raise AssistantGatewayError("AI_GATEWAY_URL deve usare HTTPS.")
     return url, secret
+
+
+def _assistant_snapshot_preview(value, *, max_items=5):
+    if isinstance(value, dict):
+        return {
+            str(key)[:80]: _assistant_snapshot_preview(item)
+            for key, item in list(value.items())[:max_items]
+        }
+    if isinstance(value, list):
+        return [_assistant_snapshot_preview(item) for item in value[:max_items]]
+    if isinstance(value, str):
+        return value[:120]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:120]
+
+
+def assistant_gateway_system_message(snapshot, voice_mode=False):
+    list_fields = (
+        "debtors_outstanding",
+        "open_invoices",
+        "stock",
+        "low_stock",
+        "open_orders",
+        "upcoming_deliveries",
+        "attendance_today",
+        "expenses_this_month",
+        "fleet",
+        "spare_parts_to_buy",
+    )
+    compact_snapshot = {
+        key: snapshot[key]
+        for key in ("today", "timezone", "currency", "totals", "week", "month", "week_start", "month_start")
+        if key in snapshot
+    }
+    preview_counts = {}
+    for key in list_fields:
+        value = snapshot.get(key)
+        if key in snapshot:
+            if isinstance(value, (dict, list)):
+                preview_counts[key] = len(value)
+            compact_snapshot[key] = _assistant_snapshot_preview(value)
+    if isinstance(snapshot.get("production"), dict):
+        compact_snapshot["production"] = _assistant_snapshot_preview(snapshot["production"])
+    if preview_counts:
+        compact_snapshot["preview_record_counts"] = preview_counts
+        compact_snapshot["snapshot_note"] = (
+            "Collections are limited previews, not complete lists. Never infer totals from preview rows; "
+            "use an ERP search tool for exact records."
+        )
+
+    while len(json.dumps(compact_snapshot, default=str)) > AI_GATEWAY_SNAPSHOT_MAX_CHARS:
+        largest_list = max(
+            (
+                key for key in list_fields
+                if isinstance(compact_snapshot.get(key), list) and compact_snapshot[key]
+            ),
+            key=lambda key: len(json.dumps(compact_snapshot[key], default=str)),
+            default=None,
+        )
+        if largest_list is None:
+            compact_snapshot = {
+                key: value
+                for key, value in compact_snapshot.items()
+                if key not in list_fields and key != "snapshot_note"
+            }
+            compact_snapshot["snapshot_note"] = (
+                "ERP snapshot details were omitted to fit the request. Use ERP search tools for exact records."
+            )
+            break
+        compact_snapshot[largest_list] = compact_snapshot[largest_list][:-1]
+
+    return assistant_system_message(compact_snapshot, voice_mode)
 
 
 async def _ollama_stream_events(response):
@@ -23316,7 +23391,7 @@ async def _assistant_gateway_chat_stream(messages):
         content = message.get("content")
         if not isinstance(content, str):
             message["content"] = ""
-        if len(message["content"]) > 16000:
+        if len(message["content"]) > AI_GATEWAY_MESSAGE_MAX_CHARS:
             raise AssistantGatewayError(
                 "La richiesta o i risultati ERP sono troppo lunghi per l’assistente. Prova con una ricerca più specifica."
             )
@@ -25118,7 +25193,7 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         sid = new_id()
         await db.assistant_sessions.insert_one({"id": sid, "user_id": user["id"], "title": text[:60], "created_at": now_iso(), "updated_at": now_iso()})
     history = await db.assistant_messages.find({"session_id": sid}, {"_id": 0}).sort("created_at", 1).to_list(40)
-    system = assistant_system_message(await business_snapshot(user), body.voice_mode)
+    system = assistant_gateway_system_message(await business_snapshot(user), body.voice_mode)
     await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "user", "content": text, "created_at": now_iso()})
     messages = [{"role": "system", "content": system}]
     messages.extend({"role": m["role"], "content": m["content"]} for m in history)

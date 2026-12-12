@@ -107,3 +107,20 @@ def test_gateway_stream_uses_backend_secret_and_only_read_tools(monkeypatch):
         tool["function"]["name"] for tool in request["body"]["tools"]
     } == {"search_customers", "search_invoices", "search_orders", "search_stock"}
     assert "test-gateway-secret" not in str(events)
+
+
+def test_gateway_system_prompt_bounds_large_erp_snapshots():
+    snapshot = {
+        "today": "2026-12-12",
+        "timezone": "Africa/Johannesburg",
+        "currency": "ZAR",
+        "totals": {"outstanding": 1234},
+        "stock": [{"product": f"product-{index}", "size": "large", "current": 10} for index in range(500)],
+        "open_invoices": [{"number": f"invoice-{index}", "customer": "Customer"} for index in range(500)],
+    }
+
+    prompt = server.assistant_gateway_system_message(snapshot)
+
+    assert len(prompt) <= server.AI_GATEWAY_MESSAGE_MAX_CHARS
+    assert '"preview_record_counts": {"open_invoices": 500, "stock": 500}' in prompt
+    assert "limited previews, not complete lists" in prompt
