@@ -159,7 +159,7 @@ function NoteModal({ order, vehicleName, settings, onClose }) {
       });
     return () => { active = false; };
   }, [order?.id]);
-  const pdf = async () => { setBusy(true); try { await elementToPdf(ref.current, `${documentFilename("Delivery-note", order.customer_name || "Customer", order.reference, lang)}.pdf`); } catch (e) { toast.error(e.message); } finally { setBusy(false); } };
+  const pdf = async () => { setBusy(true); try { await elementToPdf(ref.current, `${documentFilename("Delivery-note", order.customer_name || "Customer", order.reference, lang)}.pdf`, { fitToOnePage: true }); } catch (e) { toast.error(e.message); } finally { setBusy(false); } };
   const saveDriverConfirmation = async (signatureData, driverName) => {
     try {
       const saved = await api.post(`/orders/${order.id}/driver-confirmation`, {

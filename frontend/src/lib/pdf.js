@@ -1,6 +1,6 @@
 import { buildPdfSnapshotLayout, getPdfImageLayout, getPrintPageScale } from "./pdf-layout.mjs";
 
-export async function elementToPdf(el, filename = "document.pdf") {
+export async function elementToPdf(el, filename = "document.pdf", { fitToOnePage = false } = {}) {
   if (!el) throw new Error("PDF target is not ready yet.");
 
   const { cloneWidth, wrapperWidth } = buildPdfSnapshotLayout({
@@ -40,13 +40,15 @@ export async function elementToPdf(el, filename = "document.pdf") {
       import("html2canvas-pro"),
       import("jspdf"),
     ]);
+    const canvasWidth = clone.scrollWidth || clone.offsetWidth || 794;
+    const canvasHeight = clone.scrollHeight || clone.offsetHeight || 1200;
     const canvas = await html2canvas(clone, {
-      scale: 2,
+      scale: fitToOnePage ? Math.min(2, 16000 / Math.max(canvasWidth, canvasHeight)) : 2,
       backgroundColor: "#ffffff",
       useCORS: true,
       logging: false,
-      width: clone.scrollWidth || clone.offsetWidth || 794,
-      height: clone.scrollHeight || clone.offsetHeight || 1200,
+      width: canvasWidth,
+      height: canvasHeight,
       scrollX: 0,
       scrollY: 0,
       windowWidth: Math.max(document.documentElement.clientWidth, window.innerWidth || 1200),
@@ -56,10 +58,16 @@ export async function elementToPdf(el, filename = "document.pdf") {
     const pdf = new jsPDF({ unit: "mm", format: "a4" });
     const pageWidth = 210;
     const pageHeight = 297;
-    const imageLayout = getPdfImageLayout(canvas.width, canvas.height, pageWidth, pageHeight);
+    const imageLayout = getPdfImageLayout(
+      canvas.width,
+      canvas.height,
+      pageWidth,
+      pageHeight,
+      fitToOnePage,
+    );
     const img = canvas.toDataURL("image/png");
 
-    pdf.addImage(img, "PNG", imageLayout.x, 0, imageLayout.width, imageLayout.height);
+    pdf.addImage(img, "PNG", imageLayout.x, imageLayout.y || 0, imageLayout.width, imageLayout.height);
     for (let page = 1; page < imageLayout.pageCount; page += 1) {
       pdf.addPage();
       pdf.addImage(img, "PNG", 0, -page * pageHeight, pageWidth, imageLayout.height);

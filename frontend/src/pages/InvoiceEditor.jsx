@@ -1552,6 +1552,7 @@ export default function InvoiceEditor({ express = false }) {
       await elementToPdf(
         deliveryNoteRef.current,
         `${documentFilename("Delivery-note", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
+        { fitToOnePage: true },
       );
       toast.success("Delivery note PDF downloaded");
       if (deliveryNoteReturnToInvoicesRef.current) {

@@ -6,7 +6,26 @@ export function getPrintPageScale(contentHeightPx, pageHeightMm = 297, safetyMar
   return Math.min(1, usableHeightPx / contentHeightPx);
 }
 
-export function getPdfImageLayout(canvasWidth, canvasHeight, pageWidth = 210, pageHeight = 297) {
+export function getPdfImageLayout(
+  canvasWidth,
+  canvasHeight,
+  pageWidth = 210,
+  pageHeight = 297,
+  fitToOnePage = false,
+) {
+  if (fitToOnePage) {
+    const scale = Math.min(pageWidth / canvasWidth, pageHeight / canvasHeight);
+    const width = canvasWidth * scale;
+    const height = canvasHeight * scale;
+    return {
+      pageCount: 1,
+      x: (pageWidth - width) / 2,
+      y: (pageHeight - height) / 2,
+      width,
+      height,
+    };
+  }
+
   const renderedHeight = (canvasHeight * pageWidth) / canvasWidth;
   if (renderedHeight <= pageHeight * 1.03) {
     const scale = Math.min(1, pageHeight / renderedHeight);

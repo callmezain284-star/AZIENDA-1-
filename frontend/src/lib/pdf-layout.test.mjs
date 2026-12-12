@@ -37,3 +37,12 @@ test('genuinely long documents retain all content across the required A4 pages',
   assert.equal(layout.pageCount, 2);
   assert.equal(layout.height, (1800 * 210) / 794);
 });
+
+test('delivery notes fit all content on one A4 page even when the order is very long', () => {
+  const layout = getPdfImageLayout(794, 6000, 210, 297, true);
+
+  assert.equal(layout.pageCount, 1);
+  assert.equal(layout.height, 297);
+  assert.ok(layout.width < 210);
+  assert.ok(layout.x > 0);
+});

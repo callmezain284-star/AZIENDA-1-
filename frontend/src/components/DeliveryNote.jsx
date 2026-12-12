@@ -94,11 +94,11 @@ export const DeliveryNote = forwardRef(function DeliveryNote({ order, signature 
         </table>
       </div>}
       {order.notes && <p className="mt-4"><b>{t.notes}:</b> {order.notes}</p>}
-      <div className="mt-12 border-t border-slate-300 pt-4">
+      <div className="mt-6 border-t border-slate-300 pt-3">
         <p className="font-semibold">{t.loadedBy}</p>
         <p className="mt-1 text-sm">{t.confirmation}</p>
-        <div className="mt-3 flex min-h-20 items-end gap-4">
-          {signature?.signature_data && <img src={signature.signature_data} alt={t.sign} className="max-h-16 max-w-56 object-contain" />}
+        <div className="mt-2 flex min-h-12 items-end gap-3">
+          {signature?.signature_data && <img src={signature.signature_data} alt={t.sign} className="max-h-8 max-w-36 object-contain" />}
           <div className="min-w-52 flex-1 border-b border-slate-800 pb-1 text-sm">
             {signature?.driver_name && <span>{t.signedBy}: {signature.driver_name}</span>}
           </div>
@@ -108,17 +108,17 @@ export const DeliveryNote = forwardRef(function DeliveryNote({ order, signature 
       </div>
       {isIqFoamManufacturing && <div
         dir="ltr"
-        className="mt-8 grid grid-cols-2 gap-10 text-slate-700"
+        className="mt-4 grid grid-cols-2 gap-8 text-slate-700"
         style={{ breakInside: "avoid", pageBreakInside: "avoid" }}
         data-testid="manufacturing-delivery-note-signatures"
       >
         <div>
-          <div className="h-10 border-b border-slate-500" />
+          <div className="h-7 border-b border-slate-500" />
           <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
           <p className="text-[9px]">DISPATCHED BY (IQFOAM MANUFACTURING)</p>
         </div>
         <div>
-          <div className="h-10 border-b border-slate-500" />
+          <div className="h-7 border-b border-slate-500" />
           <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
           <p className="text-[9px]">RECEIVED BY: {order.customer_name || "CUSTOMER"}</p>
         </div>
