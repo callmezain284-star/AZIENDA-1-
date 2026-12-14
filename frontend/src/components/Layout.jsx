@@ -3,7 +3,7 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import {
-  Menu, X, LogOut, Bell, ChevronDown, Building2, LockKeyhole, SlidersHorizontal, PanelsTopLeft,
+  Menu, X, LogOut, Bell, ClipboardList, ChevronDown, Building2, LockKeyhole, SlidersHorizontal, PanelsTopLeft,
   Moon, Smartphone, Sun,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
@@ -12,6 +12,7 @@ import { preloadPage } from "@/lib/pageLoaders";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { companyBrandName, companyProfileName, dedicatedCompanyDomain } from "@/lib/company";
 import { isSectionAvailableForCompany, navigationGroupsForCompany } from "@/lib/navigation";
+import { Modal } from "@/components/common";
 
 function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }) {
   const reduceMotion = useReducedMotion();
@@ -172,12 +173,19 @@ export default function Layout() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [dismissingNotificationIds, setDismissingNotificationIds] = useState([]);
   const [dismissingAllNotifications, setDismissingAllNotifications] = useState(false);
+  const [reminders, setReminders] = useState([]);
+  const [remindersOpen, setRemindersOpen] = useState(false);
+  const [loadingReminders, setLoadingReminders] = useState(false);
   const mainScrollRef = useRef(null);
+  const reminderErrorShown = useRef(false);
   const nav = useNavigate();
   const dedicatedDomain = dedicatedCompanyDomain();
   const canTogglePhoneView = user?.is_primary_owner
     && user?.is_owner
     && !user?.is_worker;
+  const canViewReminders = user?.company_id === "superiqfoam"
+    && !user?.is_worker
+    && (user?.is_owner || user?.is_company_owner);
 
   const findHorizontalScrollRegion = (target) => {
     if (!(target instanceof Element)) return null;
@@ -229,6 +237,60 @@ export default function Layout() {
     }
   };
   useEffect(() => { if (user?.company_id) loadNotifications(); }, [user?.company_id]);
+  useEffect(() => {
+    if (!canViewReminders) {
+      setReminders([]);
+      setRemindersOpen(false);
+      return undefined;
+    }
+
+    let active = true;
+    const loadUnshownReminders = async () => {
+      if (!active || document.visibilityState === "hidden") return;
+      try {
+        const response = await api.getUncached("/reminders/today");
+        if (!active) return;
+        reminderErrorShown.current = false;
+        if (!response.items?.length) return;
+        setReminders((current) => {
+          const itemsById = new Map(current.map((item) => [item.id, item]));
+          response.items.forEach((item) => itemsById.set(item.id, item));
+          return [...itemsById.values()];
+        });
+        setRemindersOpen(true);
+      } catch (error) {
+        if (active && !reminderErrorShown.current) {
+          toast.error(apiError(error));
+          reminderErrorShown.current = true;
+        }
+      }
+    };
+    void loadUnshownReminders();
+    const interval = window.setInterval(loadUnshownReminders, 60000);
+    window.addEventListener("focus", loadUnshownReminders);
+    window.addEventListener("erp:manus-reminders-updated", loadUnshownReminders);
+    document.addEventListener("visibilitychange", loadUnshownReminders);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", loadUnshownReminders);
+      window.removeEventListener("erp:manus-reminders-updated", loadUnshownReminders);
+      document.removeEventListener("visibilitychange", loadUnshownReminders);
+    };
+  }, [canViewReminders, user?.id]);
+  const reopenTodaysReminders = async () => {
+    if (loadingReminders) return;
+    setLoadingReminders(true);
+    try {
+      const response = await api.getUncached("/reminders/today?manual=true");
+      setReminders(response.items || []);
+      setRemindersOpen(true);
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setLoadingReminders(false);
+    }
+  };
   useEffect(() => {
     if (!user?.company_id) return undefined;
     const refreshVisibleNotifications = () => {
@@ -408,6 +470,17 @@ export default function Layout() {
           >
             {theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
           </button>
+          {canViewReminders && <button
+            type="button"
+            onClick={() => void reopenTodaysReminders()}
+            aria-label="Riapri promemoria di oggi"
+            title="Riapri promemoria di oggi"
+            data-testid="reopen-reminders-btn"
+            disabled={loadingReminders}
+            className="shrink-0 rounded-full border border-border p-2 text-slate-500 hover:bg-white/40 hover:text-slate-800 disabled:opacity-50"
+          >
+            <ClipboardList size={19} />
+          </button>}
           <div className="relative shrink-0">
             <motion.button
               type="button"
@@ -483,6 +556,20 @@ export default function Layout() {
           </Suspense>
         </main>
       </div>
+      <Modal open={remindersOpen} onClose={() => setRemindersOpen(false)} title="Promemoria di oggi">
+        {reminders.length === 0 ? (
+          <p className="text-sm text-slate-500">Nessun promemoria attivo per oggi.</p>
+        ) : (
+          <ul className="space-y-3">
+            {reminders.map((reminder) => (
+              <li key={reminder.id} className="rounded-lg border border-border bg-white p-3" data-testid={`today-reminder-${reminder.id}`}>
+                <p className="text-sm font-medium text-slate-800">{reminder.message}</p>
+                <p className="mt-1 text-xs text-slate-500">{reminder.target_date}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Modal>
     </div>
   );
 }

@@ -18,13 +18,50 @@ browser trying to connect to its own `localhost`. Production builds use the same
 route, which the deployed host proxies to the backend; they do not embed a machine-local backend
 URL in browser assets.
 
-## Local Ollama in the deployed AI Agent
+## AI chat
 
-The AI Agent calls Ollama from the user's browser at `http://127.0.0.1:11434`; ERP context and tool execution remain behind the authenticated backend. Install the selected model locally and allow only the exact HTTPS origin of the deployed app with Ollama's `OLLAMA_ORIGINS` setting. On macOS, set that variable for the Ollama desktop app, quit and reopen Ollama, then reload the ERP page. Keep Ollama bound to loopback; do not expose port `11434` to the network or use a wildcard origin.
+The owner-only AI chat is text-only and uses the backend AI Gateway. Configure
+`AI_GATEWAY_URL` and `AI_GATEWAY_SECRET` in `backend/.env`; the URL must be an
+HTTPS streaming chat-completions endpoint. The chat can answer general questions,
+and has no voice or general-purpose tools/integrations. “Nuovo promemoria
+Manus” extracts a reminder draft from natural language; the owner can edit it
+and must confirm before the ERP saves it. Saving is a backend ERP operation,
+not a call to the AI Gateway or Manus API. Manus reads the saved reminder from
+the direct integration endpoints below. The dedicated “Nuovo ordine” flow can
+look up customer/product names to prepare a draft and creates an order only
+after the owner reviews the preview. “Create Order” submits the reviewed draft;
+“Download and Submit” attempts to download its PDF first and submits the order
+even if the download fails, showing an error notification. “Cancel” discards
+the draft without creating an order.
 
-Common greetings, latest-record lookups, today's financial lists, clearly formatted expense proposals, explicit product-price lookups, and size-specific stock requests use a deterministic fast path without local model inference. Adding a product and changing stock quantities still create ERP proposals and require explicit confirmation. Fast-path requests combine session preparation and tool execution into one backend round trip; refreshing the conversation list does not delay the reply.
+## Manus reminders integration
 
-The browser asks Ollama to keep the selected model loaded for 30 minutes after its last request. This helps avoid model reload delays after short pauses, at the cost of keeping the model's memory allocated.
+Set `MANUS_ERP_API_KEY` as a backend runtime secret. Never commit or log its
+value. Manus must send `Authorization: Bearer <key>` and
+`Content-Type: application/json` on every request to `/api/integrations/manus`.
+The integration is restricted to company `super-iq-foam` and reminder
+read/create/complete permissions; it has no order endpoints.
+
+- `GET /auth/me` verifies the integration.
+- `GET /reminders?status=active|completed|all&due_only=true&limit=50` lists reminders.
+- `GET /reminders/{reminder_id}` reads one reminder.
+- `POST /reminders` accepts `{"message":"...","target_date":"YYYY-MM-DD"}`.
+  If `target_date` is omitted, the next day in `Africa/Johannesburg` is used.
+  Every request must include an `Idempotency-Key` header. Reusing the same key
+  with the same payload returns the existing reminder; reusing it with a
+  different payload returns HTTP 409.
+- `POST /reminders/{reminder_id}/complete` completes a reminder idempotently.
+
+ERP-created reminders use the owner-authenticated AI Chat endpoints
+`POST /api/assistant/reminder-draft` and `POST /api/assistant/reminders`.
+The draft is not stored until the owner confirms it. These endpoints do not
+require or expose `MANUS_ERP_API_KEY`; Manus uses that secret only when calling
+the integration endpoints above.
+
+The ERP shows due reminders once per day to owners during 08:20–17:30 in
+`Africa/Johannesburg`; owners can reopen that day's reminders manually. Set
+`CORS_ORIGINS` to the exact authorized HTTPS browser origins in production.
+Manus server-to-server requests do not require CORS.
 
 ## Scripts
 
