@@ -261,10 +261,13 @@ function Protected({ children }) {
   return children;
 }
 
-function GlobalOwnerOnly({ children }) {
+function GlobalOwnerOnly({ children, companyId }) {
   const { user, booting } = useAuth();
   if (booting || user === null) return <RouteLoading />;
   if (!user || !user.is_primary_owner || !user.is_owner || user.is_worker) {
+    return <Navigate to="/" replace />;
+  }
+  if (companyId && (user._active_company_id || user.company_id) !== companyId) {
     return <Navigate to="/" replace />;
   }
   return children;
@@ -293,7 +296,7 @@ function AppRouter() {
           <Route path="/shared-warehouse-report/:token" element={<Suspense fallback={<RouteLoading />}><SharedWarehouseReport /></Suspense>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
-            <Route path="/assistant" element={<GlobalOwnerOnly><Assistant /></GlobalOwnerOnly>} />
+            <Route path="/assistant" element={<GlobalOwnerOnly companyId="superiqfoam"><Assistant /></GlobalOwnerOnly>} />
             <Route path="/customers" element={<Customers />} />
             <Route path="/suppliers" element={<Suppliers />} />
             <Route path="/client-payments" element={<ClientPayments />} />

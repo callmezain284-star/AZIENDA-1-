@@ -473,8 +473,8 @@ export default function Layout() {
           {canViewReminders && <button
             type="button"
             onClick={() => void reopenTodaysReminders()}
-            aria-label="Riapri promemoria di oggi"
-            title="Riapri promemoria di oggi"
+            aria-label="Apri promemoria Manus"
+            title="Apri promemoria Manus"
             data-testid="reopen-reminders-btn"
             disabled={loadingReminders}
             className="shrink-0 rounded-full border border-border p-2 text-slate-500 hover:bg-white/40 hover:text-slate-800 disabled:opacity-50"
@@ -556,9 +556,9 @@ export default function Layout() {
           </Suspense>
         </main>
       </div>
-      <Modal open={remindersOpen} onClose={() => setRemindersOpen(false)} title="Promemoria di oggi">
+      <Modal open={remindersOpen} onClose={() => setRemindersOpen(false)} title="Promemoria Manus">
         {reminders.length === 0 ? (
-          <p className="text-sm text-slate-500">Nessun promemoria attivo per oggi.</p>
+          <p className="text-sm text-slate-500">Nessun promemoria attivo.</p>
         ) : (
           <ul className="space-y-3">
             {reminders.map((reminder) => (

@@ -20,7 +20,9 @@ URL in browser assets.
 
 ## AI chat
 
-The owner-only AI chat is text-only and uses the backend AI Gateway. Configure
+The AI chat is available only to the Global Owner while the active profile is
+SUPERIQFOAM; the backend enforces the same restriction on all assistant APIs.
+It is text-only and uses the backend AI Gateway. Configure
 `AI_GATEWAY_URL` and `AI_GATEWAY_SECRET` in `backend/.env`; the URL must be an
 HTTPS streaming chat-completions endpoint. The chat can answer general questions,
 and has no voice or general-purpose tools/integrations. “Nuovo promemoria
@@ -32,7 +34,11 @@ look up customer/product names to prepare a draft and creates an order only
 after the owner reviews the preview. “Create Order” submits the reviewed draft;
 “Download and Submit” attempts to download its PDF first and submits the order
 even if the download fails, showing an error notification. “Cancel” discards
-the draft without creating an order.
+the draft without creating an order. In SUPERIQFOAM order drafts, a size and
+quantity without a product name default to Simple; “mix” and “mix color” also
+mean Simple. “Ribbon” or “pink” selects Ribbon Pink, while “black” selects
+Ribbon Black. The selected category is matched against the active product
+catalog before the draft can be submitted.
 
 ## Manus reminders integration
 

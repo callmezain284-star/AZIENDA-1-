@@ -237,6 +237,7 @@ def test_manus_reminder_http_lifecycle_requires_idempotency_key(monkeypatch):
 
 def test_erp_ai_reminder_is_saved_for_manus_only_after_confirmation(monkeypatch):
     collection = use_reminder_collection(monkeypatch)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
     monkeypatch.setenv("AI_GATEWAY_URL", "https://gateway.example/v1/chat/completions")
     monkeypatch.setenv("AI_GATEWAY_SECRET", "test-gateway-secret")
     monkeypatch.delenv("MANUS_ERP_API_KEY", raising=False)
@@ -298,6 +299,7 @@ def test_erp_ai_reminder_is_saved_for_manus_only_after_confirmation(monkeypatch)
 
 
 def test_erp_ai_reminder_draft_defaults_to_tomorrow_and_rejects_invalid_date(monkeypatch):
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
     monkeypatch.setenv("AI_GATEWAY_URL", "https://gateway.example/v1/chat/completions")
     monkeypatch.setenv("AI_GATEWAY_SECRET", "test-gateway-secret")
     monkeypatch.setattr(server, "local_today", lambda: date(2026, 12, 14))
@@ -473,6 +475,50 @@ def test_owner_reminder_is_shown_once_and_can_be_reopened_manually(monkeypatch):
     assert repeated["items"] == []
     assert [item["id"] for item in reopened["items"]] == ["today-reminder"]
     assert collection.rows[0]["shown_to"] == ["owner-1:2026-12-14"]
+
+
+def test_manual_reminder_section_lists_active_reminders_for_any_date(monkeypatch):
+    use_reminder_collection(monkeypatch, [
+        {
+            "id": "future-reminder",
+            "company_id": "super-iq-foam",
+            "message": "Future reminder",
+            "target_date": "2026-12-15",
+            "status": "active",
+            "created_at": "2026-12-14",
+            "shown_to": [],
+        },
+        {
+            "id": "overdue-reminder",
+            "company_id": "super-iq-foam",
+            "message": "Overdue reminder",
+            "target_date": "2026-12-13",
+            "status": "active",
+            "created_at": "2026-12-13",
+            "shown_to": [],
+        },
+        {
+            "id": "completed-reminder",
+            "company_id": "super-iq-foam",
+            "message": "Completed reminder",
+            "target_date": "2026-12-14",
+            "status": "completed",
+            "created_at": "2026-12-14",
+            "shown_to": [],
+        },
+    ])
+    monkeypatch.setattr(
+        server,
+        "local_now",
+        lambda: datetime.fromisoformat("2026-12-14T09:00:00+02:00"),
+    )
+    owner = {"id": "owner-1", "role": "owner", "_active_company_id": "superiqfoam"}
+
+    manual = asyncio.run(server.get_today_reminders(manual=True, user=owner))
+    automatic = asyncio.run(server.get_today_reminders(user=owner))
+
+    assert [item["id"] for item in manual["items"]] == ["overdue-reminder", "future-reminder"]
+    assert automatic["items"] == []
 
 
 @pytest.mark.parametrize(("clock", "expected"), [

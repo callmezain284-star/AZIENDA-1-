@@ -2,13 +2,13 @@ import {
   LayoutDashboard, ContactRound, ReceiptText, Package, Factory, CalendarCheck,
   ShoppingBag, HandCoins, CarFront, Receipt, ChartNoAxesCombined,
   Building2, Handshake, Settings as Cog, ClipboardCheck,
-  Warehouse, Boxes, ClipboardList, Sparkles,
+  Warehouse, Boxes, ClipboardList, MessageSquare,
 } from "lucide-react";
 
 export const NAV_GROUPS = [
   { id: "overview", label: "Overview", items: [
     { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true, section: "dashboard" },
-    { to: "/assistant", label: "AI Agent", icon: Sparkles, section: "assistant", globalOwnerOnly: true },
+    { to: "/assistant", label: "AI Chat", icon: MessageSquare, section: "assistant", companyId: "superiqfoam", globalOwnerOnly: true },
   ] },
   { id: "sales", label: "Sales", items: [
     { to: "/customers", label: "Customers", icon: ContactRound, section: "customers" },
