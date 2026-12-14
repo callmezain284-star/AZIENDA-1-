@@ -279,9 +279,12 @@ export default function InvoiceEditor({
 
   useEffect(() => {
     setAssistantDraftCatalogReady(false);
-    const invoiceDataRequest = Promise.all([api.get("/customers"), api.getUncached("/prices"), api.get("/settings"), api.get("/drivers")])
-      .then(([c, p, s, d]) => {
-        setCustomers(c); setPrices(p); setSettings(s); setDrivers(d.filter((driver) => driver.active !== false));
+    api.get("/customers")
+      .then(setCustomers)
+      .catch((error) => toast.error(`Could not load customers: ${apiError(error)}`));
+    const invoiceDataRequest = Promise.all([api.getUncached("/prices"), api.get("/settings"), api.get("/drivers")])
+      .then(([p, s, d]) => {
+        setPrices(p); setSettings(s); setDrivers(d.filter((driver) => driver.active !== false));
         if (!id) setInv((prev) => ({
           ...prev,
           tax_enabled: sp.get("quotation") === "1" ? true : s.tax_enabled,
@@ -2008,7 +2011,7 @@ export default function InvoiceEditor({
                   </option>)}
                 </Select>}
                 <Input label="Customer *" list="invoice-customer-options" value={inv.customer_name || ""} onChange={(e) => setCustomerName(e.target.value)} data-testid="invoice-customer-select" />
-                <datalist id="invoice-customer-options">{customers.filter((customer) => customer.active).map((customer) => <option key={customer.id} value={customer.name} />)}</datalist>
+                <datalist id="invoice-customer-options">{customers.filter((customer) => customer.active !== false).map((customer) => <option key={customer.id} value={customer.name} />)}</datalist>
                 <Input label="Client Number" value={inv.client_number || ""} onChange={(event) => setInv({ ...inv, client_number: event.target.value })} disabled={!canEditClientNumber} data-testid="invoice-client-number" />
                 {isCod && <div className="grid grid-cols-2 gap-3 rounded-md border border-amber-200 bg-amber-50/50 p-3" data-testid="invoice-cod-fields">
                   <Input label="Cash to collect (R)" type="number" min="0" step="0.01" value={inv.cod_amount_due ?? ""} placeholder={totals.total ? String(Math.round(totals.total * 100) / 100) : ""} onChange={(e) => setInv({ ...inv, cod_amount_due: e.target.value })} data-testid="invoice-cod-due" />
