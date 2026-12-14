@@ -352,6 +352,10 @@ export default function Assistant() {
               </div>
               <div>
                 <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Prodotti e quantità</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Per modificare una riga, chiedilo in chat indicando il numero o il prodotto, per esempio:
+                  “cambia la quantità della riga 2 a 10”.
+                </p>
                 {orderDraft?.items?.length ? (
                   <div className="mt-2 overflow-x-auto rounded-lg border border-border">
                     <table className="w-full text-left text-sm" data-testid="assistant-order-items-table">
@@ -526,7 +530,7 @@ export default function Assistant() {
             <Textarea
               aria-label="Messaggio"
               placeholder={orderMode
-                ? "Es. Mario Rossi, 3 Simple 910x100…"
+                ? "Es. Mario Rossi, 3 Simple 910x100… oppure cambia la quantità della riga 1 a 10"
                 : reminderMode
                   ? "Es. Richiamare Mario Rossi il 15 dicembre 2026"
                   : "Scrivi un messaggio…"}

@@ -333,23 +333,134 @@ def test_order_draft_previews_order_without_creating_it(monkeypatch):
     assert [message["role"] for message in messages.rows] == ["user", "assistant"]
 
 
+def test_order_draft_edits_requested_item_and_preserves_other_rows(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=Collection(),
+        assistant_messages=Collection(),
+    ))
+
+    async def catalog():
+        return (
+            [{"id": "customer-1", "name": "Mario Rossi", "city": "Milano"}],
+            ["Simple", "Ribbon Pink"],
+        )
+
+    monkeypatch.setattr(server, "_assistant_order_catalog", catalog)
+
+    async def stream(request_messages):
+        payload = json.loads(request_messages[1]["content"])
+        assert payload["current_draft"]["items"] == [
+            {"category": "Simple", "size": "910x100", "qty": 3.0},
+            {"category": "Ribbon Pink", "size": "1000x100", "qty": 5.0},
+        ]
+        assert "complete final items list" in request_messages[0]["content"]
+        yield {
+            "type": "delta",
+            "content": json.dumps({
+                "customer_name": "Mario Rossi",
+                "destination": "Milano",
+                "items": [
+                    {"category": "Simple", "size": "910x100", "qty": 3},
+                    {"category": "Ribbon Pink", "size": "1000x100", "qty": 8},
+                ],
+            }),
+        }
+
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+
+    async def request():
+        return await server.assistant_order_draft(
+            server.AssistantOrderDraftIn(
+                message="Cambia la quantità della riga 2 a 8",
+                current_draft={
+                    "customer_id": "customer-1",
+                    "customer_name": "Mario Rossi",
+                    "destination": "Milano",
+                    "items": [
+                        {"category": "Simple", "size": "910x100", "qty": 3, "product_valid": True},
+                        {"category": "Ribbon Pink", "size": "1000x100", "qty": 5, "product_valid": True},
+                    ],
+                },
+            ),
+            {"id": "owner-1"},
+        )
+
+    result = asyncio.run(request())
+
+    assert result["draft"]["items"] == [
+        {"category": "Simple", "size": "910x100", "qty": 3.0, "product_valid": True},
+        {"category": "Ribbon Pink", "size": "1000x100", "qty": 8.0, "product_valid": True},
+    ]
+
+
+def test_order_draft_can_remove_last_item_from_preview(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=Collection(),
+        assistant_messages=Collection(),
+    ))
+
+    async def catalog():
+        return (
+            [{"id": "customer-1", "name": "Mario Rossi", "city": "Milano"}],
+            ["Simple"],
+        )
+
+    monkeypatch.setattr(server, "_assistant_order_catalog", catalog)
+
+    async def stream(_request_messages):
+        yield {
+            "type": "delta",
+            "content": '{"customer_name":null,"destination":null,"items":[]}',
+        }
+
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+
+    async def request():
+        return await server.assistant_order_draft(
+            server.AssistantOrderDraftIn(
+                message="Rimuovi l’unica riga dalla preview",
+                current_draft={
+                    "customer_id": "customer-1",
+                    "customer_name": "Mario Rossi",
+                    "destination": "Milano",
+                    "items": [
+                        {"category": "Simple", "size": "910x100", "qty": 3, "product_valid": True},
+                    ],
+                },
+            ),
+            {"id": "owner-1"},
+        )
+
+    result = asyncio.run(request())
+
+    assert result["draft"]["items"] == []
+    assert result["missing_fields"] == ["almeno un prodotto con la quantità"]
+
+
 @pytest.mark.parametrize(
-    ("extracted_category", "extracted_size", "expected_category"),
+    ("extracted_category", "extracted_size", "message", "expected_category"),
     [
-        (None, "910x100", "Simple"),
-        ("910x100", None, "Simple"),
-        ("mix", "910x100", "Simple"),
-        ("mix color", "910x100", "Simple"),
-        ("ribbon", "910x100", "Ribbon Pink"),
-        ("pink", "910x100", "Ribbon Pink"),
-        ("pink 910x100", None, "Ribbon Pink"),
-        ("black", "910x100", "Ribbon Black"),
+        (None, "910x100", "Mario Rossi 910x100 5", "Simple"),
+        ("910x100", None, "Mario Rossi 910x100 5", "Simple"),
+        ("mix", "910x100", "Mario Rossi mix 910x100 5", "Simple"),
+        ("mix color", "910x100", "Mario Rossi mix color 910x100 5", "Simple"),
+        ("ribbon", "910x100", "Mario Rossi ribbon 910x100 5", "Ribbon Pink"),
+        ("pink", "910x100", "Mario Rossi 910x100 pink 5", "Ribbon Pink"),
+        ("pink 910x100", None, "Mario Rossi pink 910x100 5", "Ribbon Pink"),
+        ("black", "910x100", "Mario Rossi 910x100 black 5", "Ribbon Black"),
+        ("Simple", "910x100", "Mario Rossi 910x100 pink 5", "Ribbon Pink"),
+        ("Simple", "910x100", "Mario Rossi 910x100 black 5", "Ribbon Black"),
     ],
 )
 def test_order_draft_infers_simple_and_ribbon_variants(
     monkeypatch,
     extracted_category,
     extracted_size,
+    message,
     expected_category,
 ):
     configure_gateway(monkeypatch)
@@ -382,7 +493,7 @@ def test_order_draft_infers_simple_and_ribbon_variants(
 
     async def request():
         return await server.assistant_order_draft(
-            server.AssistantOrderDraftIn(message="Mario Rossi 910x100 5"),
+            server.AssistantOrderDraftIn(message=message),
             {"id": "owner-1"},
         )
 
