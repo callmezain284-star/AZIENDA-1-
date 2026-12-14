@@ -193,6 +193,20 @@ function ReportTables({ report, onExcludePayment, excludingPaymentId }) {
         totalLabel="Total Diesel"
         total={report.totals?.diesel}
       />
+      <ReportSection
+        number="05"
+        title="CASH DEPOSITED INTO BANK (INTERNAL TRANSFERS)"
+        columns={[
+          { key: "no", label: "NO", render: (_row, index) => index + 1 },
+          { key: "bank", label: "BANK / ACCOUNT", render: (row) => row.bank_name },
+          { key: "reference", label: "BANK REFERENCE", render: (row) => row.reference },
+          { key: "notes", label: "NOTES", render: (row) => row.notes },
+          { key: "amount", label: "AMOUNT", align: "right", render: (row) => formatMoney(row.amount) },
+        ]}
+        rows={report.bank_deposits || []}
+        totalLabel="Total Deposited"
+        total={report.totals?.bank_deposits}
+      />
     </div>
   );
 }
@@ -553,6 +567,9 @@ export default function DailyReport() {
   const [excludingPaymentId, setExcludingPaymentId] = useState("");
 
   const reportRequestId = useRef(0);
+  const reportInFlight = useRef(false);
+  const reportAbortController = useRef(null);
+  const previousReportDate = useRef(reportDate);
   const companyName = report?.company_name || companyDailyReportName(user?.company_id);
   const accessibleCompanies = Array.isArray(user?.company_ids) && user.company_ids.length
     ? user.company_ids
@@ -564,22 +581,48 @@ export default function DailyReport() {
     }
   }, [reportCompany, user?.company_id, user?.company_ids]);
 
+  useEffect(() => () => {
+    reportRequestId.current += 1;
+    reportAbortController.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    if (previousReportDate.current === reportDate) return;
+    previousReportDate.current = reportDate;
+    reportRequestId.current += 1;
+    reportAbortController.current?.abort();
+    reportInFlight.current = false;
+    setLoading(false);
+  }, [reportDate]);
+
   const generateDailyReport = useCallback(async () => {
+    if (reportInFlight.current) return;
+    reportInFlight.current = true;
     const requestId = ++reportRequestId.current;
+    reportAbortController.current?.abort();
+    reportAbortController.current = new AbortController();
     setLoading(true);
     setReport(null);
     setError("");
     try {
-      const data = await api.getUncached("/daily-report", { report_date: reportDate });
+      const data = await api.getUncached(
+        "/daily-report",
+        { report_date: reportDate },
+        { signal: reportAbortController.current.signal, timeout: 30000 },
+      );
       if (requestId === reportRequestId.current) {
         setReport(data);
       }
     } catch (requestError) {
-      if (requestId === reportRequestId.current) {
-        setError(apiError(requestError));
-        toast.error(apiError(requestError));
+      if (!reportAbortController.current?.signal.aborted && requestId === reportRequestId.current) {
+        const message = reportRequestId.current === requestId
+          ? apiError(requestError)
+          : "The report request was cancelled.";
+        setError(message);
+        toast.error(message);
       }
     } finally {
+      reportInFlight.current = false;
       if (requestId === reportRequestId.current) {
         setLoading(false);
       }
