@@ -137,7 +137,7 @@ function ExpenseReportSection({ rows, total }) {
   );
 }
 
-function ReportTables({ report, onExcludePayment, excludingPaymentId }) {
+function ReportTables({ report, onExcludePayment, excludingPaymentId, onVoidBankDeposit, voidingDepositId }) {
   return (
     <div className="daily-report-grid">
       <ReportSection
@@ -202,6 +202,18 @@ function ReportTables({ report, onExcludePayment, excludingPaymentId }) {
           { key: "reference", label: "BANK REFERENCE", render: (row) => row.reference },
           { key: "notes", label: "NOTES", render: (row) => row.notes },
           { key: "amount", label: "AMOUNT", align: "right", render: (row) => formatMoney(row.amount) },
+          ...(report.can_void_bank_deposits ? [{
+            key: "actions",
+            label: "",
+            align: "right",
+            render: (row) => <button
+              type="button"
+              onClick={() => onVoidBankDeposit(row)}
+              disabled={voidingDepositId === row.id}
+              className="rounded border border-red-200 px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+              aria-label={`Remove bank deposit at ${row.bank_name || "bank"} from the daily report`}
+            >{voidingDepositId === row.id ? "Removing..." : "Remove"}</button>,
+          }] : []),
         ]}
         rows={report.bank_deposits || []}
         totalLabel="Total Deposited"
@@ -565,6 +577,7 @@ export default function DailyReport() {
   const [error, setError] = useState("");
   const [downloading, setDownloading] = useState(false);
   const [excludingPaymentId, setExcludingPaymentId] = useState("");
+  const [voidingDepositId, setVoidingDepositId] = useState("");
 
   const reportRequestId = useRef(0);
   const reportInFlight = useRef(false);
@@ -721,6 +734,23 @@ export default function DailyReport() {
     }
   };
 
+  const voidBankDepositFromDailyReport = async (deposit) => {
+    if (!report?.can_void_bank_deposits || !deposit?.id || voidingDepositId) return;
+    if (!window.confirm(
+      `Remove the ${formatMoney(deposit.amount)} bank deposit at ${deposit.bank_name || "this bank"} from the Daily Report? The deposit will be voided and retained in the audit history.`,
+    )) return;
+    setVoidingDepositId(deposit.id);
+    try {
+      await api.post(`/bank-deposits/${encodeURIComponent(deposit.id)}/void`, {});
+      toast.success("Bank deposit removed from the Daily Report.");
+      await generateDailyReport();
+    } catch (requestError) {
+      toast.error(apiError(requestError));
+    } finally {
+      setVoidingDepositId("");
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -838,6 +868,8 @@ export default function DailyReport() {
           report={report}
           onExcludePayment={excludePaymentFromDailyReport}
           excludingPaymentId={excludingPaymentId}
+          onVoidBankDeposit={voidBankDepositFromDailyReport}
+          voidingDepositId={voidingDepositId}
         />
       </div>}
       {viewMode !== "daily" && <FinancialReport

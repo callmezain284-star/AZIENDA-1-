@@ -6,6 +6,7 @@ const SECTION_STYLES = {
   "02": { accent: [77, 149, 107], background: [223, 241, 229] },
   "03": { accent: [177, 132, 84], background: [247, 233, 216] },
   "04": { accent: [112, 100, 155], background: [231, 227, 242] },
+  "05": { accent: [89, 119, 143], background: [226, 235, 242] },
 };
 const ROWS_PER_PAGE = 12;
 const CELL_FONT_SIZE = 5.8;
@@ -67,6 +68,20 @@ function sectionRows(report, mainInvoiceNo) {
       rows: report.diesel_usage || [],
       totalLabel: "Total Diesel",
       total: money(report.totals?.diesel),
+    },
+    {
+      number: "05",
+      title: "CASH DEPOSITED INTO BANK (INTERNAL TRANSFERS)",
+      columns: [
+        { label: "NO", width: 0.08, value: (_row, index) => index + 1 },
+        { label: "BANK / ACCOUNT", width: 0.23, value: (row) => row.bank_name },
+        { label: "BANK REFERENCE", width: 0.2, value: (row) => row.reference },
+        { label: "NOTES", width: 0.29, value: (row) => row.notes },
+        { label: "AMOUNT", width: 0.2, value: (row) => money(row.amount), align: "right" },
+      ],
+      rows: report.bank_deposits || [],
+      totalLabel: "Total Deposited",
+      total: money(report.totals?.bank_deposits),
     },
   ];
 }
@@ -230,7 +245,8 @@ export async function createDailyReportPdf(report, mainInvoiceNo) {
   const { jsPDF } = await import("jspdf");
   const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
   const sections = sectionRows(report, mainInvoiceNo);
-  const mainSections = sections;
+  const mainSections = sections.slice(0, 4);
+  const bankSection = sections[4];
   const pageWidth = pdf.internal.pageSize.getWidth();
   const margin = 9;
   const gapX = 4;
@@ -239,7 +255,10 @@ export async function createDailyReportPdf(report, mainInvoiceNo) {
   const sectionHeight = 78.5;
   const top = 36;
   const sectionPages = mainSections.map((section) => paginateRows(pdf, section, sectionWidth));
-  const pageCount = Math.max(1, ...sectionPages.map((pages) => pages.length));
+  const reportPageCount = Math.max(1, ...sectionPages.map((pages) => pages.length));
+  const bankSectionWidth = pageWidth - margin * 2;
+  const bankSectionPages = paginateRows(pdf, bankSection, bankSectionWidth);
+  const pageCount = reportPageCount + bankSectionPages.length;
 
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     if (pageIndex > 0) pdf.addPage("a4", "landscape");
@@ -258,11 +277,25 @@ export async function createDailyReportPdf(report, mainInvoiceNo) {
     pdf.text(`Day: ${report.day || ""}`, pageWidth / 2, 31, { align: "center" });
     pdf.text(`Company: ${report.company_name || "SUPER IQ-FOAM"}`, pageWidth - margin, 31, { align: "right" });
 
-    mainSections.forEach((section, index) => {
-      const x = margin + (index % 2) * (sectionWidth + gapX);
-      const y = top + Math.floor(index / 2) * (sectionHeight + gapY);
-      drawSection(pdf, section, sectionPages[index], x, y, sectionWidth, sectionHeight, pageIndex);
-    });
+    if (pageIndex < reportPageCount) {
+      mainSections.forEach((section, index) => {
+        const x = margin + (index % 2) * (sectionWidth + gapX);
+        const y = top + Math.floor(index / 2) * (sectionHeight + gapY);
+        drawSection(pdf, section, sectionPages[index], x, y, sectionWidth, sectionHeight, pageIndex);
+      });
+    } else {
+      const bankPageIndex = pageIndex - reportPageCount;
+      drawSection(
+        pdf,
+        bankSection,
+        bankSectionPages,
+        margin,
+        top,
+        bankSectionWidth,
+        160,
+        bankPageIndex,
+      );
+    }
   }
 
   const companyFileName = (report.company_name || "SUPERIQFOAM").replace(/[^a-z0-9]+/gi, "_");

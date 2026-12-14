@@ -20973,6 +20973,10 @@ async def get_daily_report(report_date: Optional[str] = None, user=Depends(get_c
             and selected_date == today_str()
             and is_global_owner_account(user)
         ),
+        "can_void_bank_deposits": (
+            company_id == DEFAULT_COMPANY_ID
+            and is_global_owner_account(user)
+        ),
         "day": date.fromisoformat(selected_date).strftime("%A"),
         "prepared_by": "Mr. Zuny",
         "main_invoice_no": invoices[0]["number"] if invoices else "",
@@ -21066,6 +21070,55 @@ async def create_bank_deposit(body: BankDepositIn, user=Depends(get_current_user
         reason="Cash deposited into bank; internal transfer, not income or expense.",
     )
     return bank_deposit_response(record)
+
+
+@api.post("/bank-deposits/{deposit_id}/void")
+async def void_bank_deposit(deposit_id: str, user=Depends(get_current_user)):
+    require_global_owner(user)
+    if user.get("_active_company_id") != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Bank deposits are only available in the SuperIQFoam profile.")
+
+    deposit = await db.bank_deposits.find_one(
+        {"id": deposit_id},
+        {"_id": 0},
+    )
+    if not deposit:
+        raise HTTPException(404, "Bank deposit not found.")
+    if deposit.get("archived"):
+        raise HTTPException(409, "Archived bank deposits cannot be voided.")
+    if deposit.get("voided"):
+        return {"id": deposit_id, "voided": True}
+
+    updated = await db.bank_deposits.find_one_and_update(
+        {"id": deposit_id, "voided": {"$ne": True}, "archived": {"$ne": True}},
+        {"$set": {
+            "voided": True,
+            "voided_at": now_iso(),
+            "voided_by": user.get("id"),
+        }},
+        projection={"_id": 0},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        current = await db.bank_deposits.find_one({"id": deposit_id}, {"_id": 0})
+        if not current:
+            raise HTTPException(404, "Bank deposit not found.")
+        if current.get("archived"):
+            raise HTTPException(409, "Archived bank deposits cannot be voided.")
+        if current.get("voided"):
+            return {"id": deposit_id, "voided": True}
+        raise HTTPException(409, "Bank deposit could not be voided.")
+
+    await log_audit(
+        "bank_deposit",
+        deposit_id,
+        "voided",
+        user,
+        before=bank_deposit_response(deposit),
+        after={**bank_deposit_response(updated), "voided": True},
+        reason="Removed from the Daily Report by the Global Owner.",
+    )
+    return {"id": deposit_id, "voided": True}
 
 
 @api.post("/daily-report/payments/{pid}/exclude")
