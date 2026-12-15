@@ -638,7 +638,7 @@ export default function InvoiceList({ express = false }) {
     try {
       const [invoice, settings, printTemplate] = await Promise.all([
         api.get(`/invoices/${invoiceRow.id}`),
-        api.get("/settings"),
+        api.getUncached("/settings"),
         api.getUncached("/print-templates"),
       ]);
       let customer = {
@@ -721,7 +721,7 @@ export default function InvoiceList({ express = false }) {
   ));
   const loadInvoiceDocuments = async (invoiceIds) => {
     const [settings, printTemplate] = await Promise.all([
-      api.get("/settings"),
+      api.getUncached("/settings"),
       api.getUncached("/print-templates"),
     ]);
     const results = await Promise.all(invoiceIds.map(async (invoiceId) => {

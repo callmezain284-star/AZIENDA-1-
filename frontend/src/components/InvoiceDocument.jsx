@@ -1,6 +1,6 @@
 import { forwardRef } from "react";
 import { fmtMoney, fmtDate } from "@/lib/format";
-import { companyDisplayName, invoiceCustomerBalanceLabels } from "@/lib/company";
+import { invoiceCustomerBalanceLabels } from "@/lib/company";
 import shop2shopQr from "@/assets/shop2shop-n29rxh.png";
 
 export const COMPANY = { name: "SUPER IQ-FOAM", address: ["ROCKY RIDGE LODGE", "ROCKY RIDGE FARM", "KOKSTAD, 4700"], phones: "0659279036 - 0634029112" };
@@ -36,7 +36,7 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
   const rows = (inv.items || []).filter((it) => (it.category || it.size || it.description) &&
     !(!it.category && !it.size && it.description?.trim().toLowerCase() === "opening balance"));
   const shipTo = inv.destination || customer.city || customer.address || "";
-  const companyName = companyDisplayName(settings.company_name || COMPANY.name);
+  const companyName = settings.company_name || COMPANY.name;
   const isSuperIqFoam = /super/i.test(companyName) && /iq\s*[- ]?foam/i.test(companyName);
   const isIqFoamManufacturing = /manufactur|manufactor/i.test(companyName);
   const companyAddress = settings.address || (isSuperIqFoam ? COMPANY.address.join(", ") : "");

@@ -282,7 +282,7 @@ export default function InvoiceEditor({
     api.get("/customers")
       .then(setCustomers)
       .catch((error) => toast.error(`Could not load customers: ${apiError(error)}`));
-    const invoiceDataRequest = Promise.all([api.getUncached("/prices"), api.get("/settings"), api.get("/drivers")])
+    const invoiceDataRequest = Promise.all([api.getUncached("/prices"), api.getUncached("/settings"), api.get("/drivers")])
       .then(([p, s, d]) => {
         setPrices(p); setSettings(s); setDrivers(d.filter((driver) => driver.active !== false));
         if (!id) setInv((prev) => ({
@@ -335,6 +335,17 @@ export default function InvoiceEditor({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, user?.can_edit_invoices_without_supervisor, isInvoiceOwner, express, priceZonesEnabled, freeformInvoiceItems]);
+
+  useEffect(() => {
+    const refreshSettingsOnFocus = () => {
+      if (document.visibilityState === "hidden") return;
+      api.getUncached("/settings")
+        .then(setSettings)
+        .catch((error) => toast.error(`Could not refresh company settings: ${apiError(error)}`));
+    };
+    window.addEventListener("focus", refreshSettingsOnFocus);
+    return () => window.removeEventListener("focus", refreshSettingsOnFocus);
+  }, []);
 
   useEffect(() => {
     if (!id || !inv.customer_id) return;
@@ -1674,6 +1685,9 @@ export default function InvoiceEditor({
     pdfBusyRef.current = true;
     setPdfBusy(true);
     try {
+      const latestSettings = await api.getUncached("/settings");
+      setSettings(latestSettings);
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
       await elementToPdf(element, filename);
       if (successMessage) toast.success(successMessage);
       if (returnToInvoices) nav(invoicesPath);
@@ -1839,6 +1853,9 @@ export default function InvoiceEditor({
           }
         }
       }
+      const latestSettings = await api.getUncached("/settings");
+      setSettings(latestSettings);
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
       await elementToPdf(
         deliveryNoteRef.current,
         `${documentFilename("Delivery-note", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
@@ -1909,9 +1926,16 @@ export default function InvoiceEditor({
       setExpiredQuotationPromptOpen(true);
       return;
     }
-    if (!printElement(docRef.current, inv.number || (isQuotation ? "Quotation" : "Invoice"))) {
-      toast.error("Allow pop-ups to print");
-    }
+    api.getUncached("/settings")
+      .then((latestSettings) => {
+        setSettings(latestSettings);
+        window.requestAnimationFrame(() => {
+          if (!printElement(docRef.current, inv.number || (isQuotation ? "Quotation" : "Invoice"))) {
+            toast.error("Allow pop-ups to print");
+          }
+        });
+      })
+      .catch((error) => toast.error(`Could not refresh company settings: ${apiError(error)}`));
   };
 
   const st = isQuotation
