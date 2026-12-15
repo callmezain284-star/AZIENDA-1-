@@ -23795,6 +23795,7 @@ async def _assistant_gateway_chat_stream(messages):
 class AssistantIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: Optional[str] = None
+    stream: bool = False
 
 
 class AssistantReminderExtraction(BaseModel):
@@ -23895,6 +23896,41 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         ],
         {"role": "user", "content": text},
     ]
+    if body.stream:
+        async def stream_response():
+            answer_parts = []
+            try:
+                async for event in _assistant_gateway_chat_stream(messages):
+                    if event["type"] != "delta":
+                        continue
+                    answer_parts.append(event["content"])
+                    yield _assistant_sse_event(event)
+                answer = "".join(answer_parts).strip()
+                if not answer:
+                    yield _assistant_sse_event({
+                        "type": "error",
+                        "detail": "The AI model returned no response. Please try again.",
+                    })
+                    return
+                saved_session_id = await _persist_assistant_chat_turn(
+                    session_id, user, text, answer,
+                )
+                yield _assistant_sse_event({"type": "done", "session_id": saved_session_id})
+            except AssistantGatewayError as error:
+                yield _assistant_sse_event({"type": "error", "detail": str(error)})
+            except Exception:
+                logging.exception("AI chat stream failed")
+                yield _assistant_sse_event({
+                    "type": "error",
+                    "detail": "The AI chat could not complete the response. Please try again.",
+                })
+
+        return StreamingResponse(
+            stream_response(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     answer_parts = []
     try:
         async for event in _assistant_gateway_chat_stream(messages):
@@ -23940,6 +23976,43 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         {"$set": {"updated_at": answer_timestamp}},
     )
     return {"session_id": session_id, "answer": answer}
+
+
+async def _persist_assistant_chat_turn(session_id, user, text, answer):
+    user_timestamp = now_iso()
+    if not session_id:
+        session_id = new_id()
+        await db.assistant_sessions.insert_one({
+            "id": session_id,
+            "user_id": user["id"],
+            "title": text[:60],
+            "created_at": user_timestamp,
+            "updated_at": user_timestamp,
+        })
+    await db.assistant_messages.insert_one({
+        "id": new_id(),
+        "session_id": session_id,
+        "role": "user",
+        "content": text,
+        "created_at": user_timestamp,
+    })
+    answer_timestamp = now_iso()
+    await db.assistant_messages.insert_one({
+        "id": new_id(),
+        "session_id": session_id,
+        "role": "assistant",
+        "content": answer,
+        "created_at": answer_timestamp,
+    })
+    await db.assistant_sessions.update_one(
+        {"id": session_id, "user_id": user["id"]},
+        {"$set": {"updated_at": answer_timestamp}},
+    )
+    return session_id
+
+
+def _assistant_sse_event(event):
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 @api.post("/assistant/reminder-draft")

@@ -221,6 +221,85 @@ def test_chat_saves_responses_and_sends_only_conversation_history(monkeypatch):
     assert "cannot look up live business data" in captured[0][0]["content"]
 
 
+def test_chat_streams_deltas_and_persists_the_completed_turn(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
+    sessions = Collection()
+    messages = Collection()
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=sessions,
+        assistant_messages=messages,
+    ))
+
+    async def stream(_request_messages):
+        yield {"type": "delta", "content": "Ciao "}
+        yield {"type": "delta", "content": "mondo!"}
+
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+    response = asyncio.run(server.assistant_chat(
+        server.AssistantIn(message="Ciao", stream=True),
+        {"id": "owner-1"},
+    ))
+
+    async def consume():
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
+        return "".join(chunks)
+
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in asyncio.run(consume()).splitlines()
+        if line.startswith("data: ")
+    ]
+
+    assert events[0] == {"type": "delta", "content": "Ciao "}
+    assert events[1] == {"type": "delta", "content": "mondo!"}
+    assert events[2]["type"] == "done"
+    assert len(sessions.rows) == 1
+    assert [message["content"] for message in messages.rows] == ["Ciao", "Ciao mondo!"]
+
+
+def test_chat_does_not_run_price_simulation_or_read_erp(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
+    sessions = Collection()
+    messages = Collection()
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=sessions,
+        assistant_messages=messages,
+    ))
+    erp_reads = []
+
+    async def listall(*_args, **_kwargs):
+        erp_reads.append(True)
+        raise AssertionError("price simulation must not access ERP data")
+
+    async def stream(_request_messages):
+        yield {"type": "delta", "content": "I cannot access live ERP prices."}
+
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+
+    async def request():
+        return await server.assistant_chat(
+            server.AssistantIn(message="Simulate an increase for Simple 910x100 by 3 ZAR.", stream=False),
+            {"id": "owner-1", "role": "owner", "_active_company_id": "superiqfoam"},
+        )
+
+    response = asyncio.run(request())
+
+    assert response["answer"] == "I cannot access live ERP prices."
+    assert erp_reads == []
+    assert len(sessions.rows) == 1
+
+
+def test_pdf_draft_endpoint_is_not_registered():
+    response = TestClient(server.app).post("/api/assistant/pdf-draft", json={})
+
+    assert response.status_code == 404
+
+
 def test_chat_rejects_empty_messages_and_unknown_sessions(monkeypatch):
     configure_gateway(monkeypatch)
     monkeypatch.setattr(server, "require_global_owner", lambda _user: None)

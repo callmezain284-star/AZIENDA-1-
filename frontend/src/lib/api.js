@@ -16,6 +16,93 @@ function activeToken() {
   return activeAuthToken(localStorage, sessionStorage);
 }
 
+async function postStream(url, data, onEvent) {
+  const token = activeToken();
+  const response = await fetch(`${BASE}${url}`, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      Accept: "text/event-stream",
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(data),
+  });
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      if (sessionStorage.getItem("erp-worker-access-session") === "true") {
+        const workerEntry = sessionStorage.getItem("erp-worker-access-entry");
+        sessionStorage.removeItem("erp-worker-session-token");
+        sessionStorage.removeItem("erp-worker-access-session");
+        sessionStorage.removeItem("erp-worker-write-permissions");
+        if (workerEntry && window.location.pathname !== workerEntry) {
+          window.location.href = workerEntry;
+        }
+      } else {
+        localStorage.removeItem("token");
+        if (window.location.pathname !== "/login") window.location.href = "/login";
+      }
+    }
+    const payload = await response.json().catch(() => null);
+    const detail = payload?.detail;
+    throw new Error(
+      typeof detail === "string"
+        ? detail
+        : Array.isArray(detail)
+          ? detail.map((item) => item.msg || JSON.stringify(item)).join(" ")
+          : `Request failed (${response.status})`,
+    );
+  }
+
+  if (!response.body) throw new Error("The streaming response is unavailable.");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let dataLines = [];
+  let completed = false;
+  const dispatchEvent = () => {
+    if (!dataLines.length) return;
+    let event;
+    try {
+      event = JSON.parse(dataLines.join("\n"));
+    } catch (error) {
+      throw new Error("The server returned an invalid streaming response.", { cause: error });
+    }
+    dataLines = [];
+    if (event.type === "error") throw new Error(event.detail || "The AI chat could not complete the response.");
+    if (event.type === "done") completed = true;
+    onEvent(event);
+  };
+  const processLine = (line) => {
+    const normalizedLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (!normalizedLine) {
+      dispatchEvent();
+      return;
+    }
+    if (normalizedLine.startsWith("data:")) {
+      dataLines.push(normalizedLine.slice(5).replace(/^ /, ""));
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      lines.forEach(processLine);
+      if (done) break;
+    }
+    if (buffer) processLine(buffer);
+    dispatchEvent();
+  } finally {
+    reader.releaseLock();
+  }
+  if (!completed) throw new Error("The AI chat ended before the response was complete.");
+}
+
 function requestSupervisorPassword() {
   const prompt = supervisorPromptQueue.then(() => new Promise((resolve) => {
     window.dispatchEvent(new CustomEvent("erp:supervisor-password-required", { detail: { resolve } }));
@@ -186,6 +273,7 @@ export const api = {
   getBlob: (u) => client.get(u, { responseType: "blob" }).then((r) => r.data),
   post: (u, d, config = {}) => client.post(u, d, config).then((r) => { invalidateGetCache(); return r.data; }),
   postUncached: (u, d, config = {}) => client.post(u, d, config).then((r) => r.data),
+  postStream: (u, d, onEvent) => postStream(u, d, onEvent),
   logout: () => {
     const token = activeToken();
     return client.post("/auth/logout", {}, {

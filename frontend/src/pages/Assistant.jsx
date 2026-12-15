@@ -83,7 +83,7 @@ export default function Assistant() {
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    endRef.current?.scrollIntoView({ behavior: busy ? "auto" : "smooth" });
   }, [messages, busy]);
 
   const startNewChat = () => {
@@ -160,23 +160,56 @@ export default function Assistant() {
     event.preventDefault();
     const message = input.trim();
     if (!message || busy) return;
+    setMessages((current) => [...current, { role: "user", content: message }]);
+    setInput("");
     setBusy(true);
     try {
-      const result = reminderMode
-        ? await api.post("/assistant/reminder-draft", { message })
-        : orderMode
-        ? await api.post("/assistant/order-draft", {
+      let result;
+      if (!reminderMode && !orderMode) {
+        let streamedAnswer = "";
+        let streamedSessionId = null;
+        const streamingMessageId = `assistant-stream-${Date.now()}`;
+        await api.postStream("/assistant/chat", {
           message,
           session_id: sessionId,
-          current_draft: orderDraft || {},
-        })
-        : await api.post("/assistant/chat", { message, session_id: sessionId });
+          stream: true,
+        }, (event) => {
+          if (event.type === "delta" && typeof event.content === "string") {
+            streamedAnswer += event.content;
+            setMessages((current) => {
+              const existingIndex = current.findIndex((item) => item.id === streamingMessageId);
+              if (existingIndex < 0) {
+                return [...current, {
+                  id: streamingMessageId,
+                  role: "assistant",
+                  content: streamedAnswer,
+                }];
+              }
+              return current.map((item, index) => (
+                index === existingIndex ? { ...item, content: streamedAnswer } : item
+              ));
+            });
+          } else if (event.type === "done" && typeof event.session_id === "string") {
+            streamedSessionId = event.session_id;
+          }
+        });
+        result = { session_id: streamedSessionId, answer: streamedAnswer.trim() };
+        setMessages((current) => current.map((item) => (
+          item.id === streamingMessageId ? { ...item, content: result.answer } : item
+        )));
+      } else {
+        result = reminderMode
+          ? await api.post("/assistant/reminder-draft", { message })
+          : await api.post("/assistant/order-draft", {
+            message,
+            session_id: sessionId,
+            current_draft: orderDraft || {},
+          });
+      }
       if (!reminderMode) setSessionId(result.session_id);
-      setMessages((current) => [
-        ...current,
-        { role: "user", content: message },
-        { role: "assistant", content: result.answer },
-      ]);
+      if (reminderMode || orderMode) {
+        setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
+      }
       if (orderMode) {
         setOrderDraft(result.draft);
         setOrderMissing(result.missing_fields || []);
@@ -185,8 +218,7 @@ export default function Assistant() {
         setReminderDraft(result.draft);
         setReminderDraftId(result.draft_id);
       }
-      setInput("");
-      if (!reminderMode) await loadSessions();
+      if (!reminderMode && !orderMode) void loadSessions();
     } catch (error) {
       toast.error(apiError(error));
     } finally {
