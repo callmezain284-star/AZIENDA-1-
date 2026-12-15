@@ -156,6 +156,9 @@ client.interceptors.response.use(
 
 export const api = {
   get: (u, params) => {
+    if (String(u).split("?")[0].replace(/\/+$/, "") === "/settings") {
+      return client.get(u, { params }).then((r) => r.data);
+    }
     const token = activeToken() || "anonymous";
     const key = `${token}:${client.getUri({ url: u, params })}`;
     const cached = cachedGets.get(key);
