@@ -753,6 +753,7 @@ export default function Dashboard() {
         </div>
       </Card>
 
+        {user?.is_primary_owner && user?.is_owner && !user?.is_worker && user?.company_ids?.includes("superiqfoam") && <button type="button" onClick={() => window.open(`${window.location.origin}/nexus`, "_blank", "noopener,noreferrer")} title="Open the authenticated NEXUS command center" className="inline-flex items-center gap-1.5 rounded-md border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-800 transition hover:border-violet-400 hover:bg-violet-100" data-testid="nexus-owner-button"><span className="h-1.5 w-1.5 rounded-full bg-violet-500" />NEXUS</button>}
       {canManageWorkers && <Section title="Workers" icon={UserPlus} action={<div className="flex items-center gap-3">
         <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">Company
           <select value={workerCompanyId} onChange={(event) => setWorkerCompanyId(event.target.value)} className="rounded-md border border-input bg-white px-2 py-1.5 text-sm" data-testid="worker-company-filter">

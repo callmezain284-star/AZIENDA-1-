@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { companyProfileName } from "./company.js";
-import { navigationLinksForCompany } from "./navigation.js";
+import { NAV_GROUPS, navigationLinksForCompany } from "./navigation.js";
+
+test("ERP keeps AI Chat in the main navigation without a Documents section", () => {
+  const overviewItems = NAV_GROUPS.find((group) => group.id === "overview").items;
+
+  assert.ok(overviewItems.some((item) => item.to === "/assistant" && item.label === "AI Chat"));
+  assert.ok(!overviewItems.some((item) => item.to === "/documents" || item.section === "documents"));
+});
 
 test("IMRAAN PLASTICS uses the correct profile name and only requested sections", () => {
   const links = navigationLinksForCompany("imraan-plastics");

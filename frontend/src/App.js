@@ -43,6 +43,7 @@ const DailyReport = lazy(pageLoaders["/daily-report"]);
 const Settings = lazy(pageLoaders["/settings"]);
 const WorkflowBuilder = lazy(pageLoaders["/workflow-builder"]);
 const InterfaceCustomization = lazy(pageLoaders["/interface-customization"]);
+const Nexus = lazy(() => import("@/pages/Nexus"));
 
 class AppErrorBoundary extends Component {
   state = { hasError: false };
@@ -294,6 +295,7 @@ function AppRouter() {
           <Route path="/worker-access/:token" element={<Suspense fallback={<RouteLoading />}><Login /></Suspense>} />
           <Route path="/shared-invoice/:token" element={<SharedInvoiceErrorBoundary><Suspense fallback={<RouteLoading />}><SharedInvoice /></Suspense></SharedInvoiceErrorBoundary>} />
           <Route path="/shared-warehouse-report/:token" element={<Suspense fallback={<RouteLoading />}><SharedWarehouseReport /></Suspense>} />
+          <Route path="/nexus/*" element={<Protected><GlobalOwnerOnly><Suspense fallback={<RouteLoading />}><Nexus /></Suspense></GlobalOwnerOnly></Protected>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
             <Route path="/assistant" element={<GlobalOwnerOnly companyId="superiqfoam"><Assistant /></GlobalOwnerOnly>} />
