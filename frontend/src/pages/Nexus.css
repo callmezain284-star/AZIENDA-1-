@@ -99,7 +99,7 @@
 .nexus-middle-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(190px, .95fr) minmax(220px, 1.03fr); gap: 10px; }
 .nexus-panel { min-width: 0; overflow: hidden; border: 1px solid rgb(147 163 198 / 15%); border-radius: 12px; background: linear-gradient(145deg, rgb(19 24 39 / 97%), rgb(13 17 30 / 98%)); box-shadow: inset 0 1px rgb(255 255 255 / 3%), 0 10px 24px rgb(0 0 0 / 12%); transition: border-color .25s ease, box-shadow .25s ease, transform .25s ease; }
 .nexus-panel:hover { border-color: rgb(150 130 255 / 26%); box-shadow: inset 0 1px rgb(255 255 255 / 4%), 0 13px 28px rgb(0 0 0 / 20%); }
-.nexus-chart-panel, .nexus-production-panel, .nexus-events-panel { padding: 12px; }
+.nexus-chart-panel, .nexus-production-panel { padding: 12px; }
 .nexus-panel-heading { display: flex; min-height: 30px; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .nexus-panel-heading h2 { margin: 0; color: #f0f2f8; font-size: 12px; font-weight: 650; letter-spacing: -.01em; }
 .nexus-panel-heading p { margin: 2px 0 0; color: #777f94; font-size: 9px; }
@@ -111,14 +111,25 @@
 .nexus-icon-button:hover { color: #fff; background: rgb(255 255 255 / 8%); }
 .nexus-chart-panel svg { max-height: none; }
 .nexus-chart-panel svg text { font-family: var(--font-sans); }
-.nexus-chart-gridline { stroke: rgb(255 255 255 / 7%); }
-.nexus-chart-tick { fill: #687186; font-family: var(--font-mono); font-size: 10px; }
-.nexus-chart-label { fill: #aab1c1; font-family: var(--font-sans); font-size: 12px; font-weight: 500; }
-.nexus-chart-value { fill: #e2e8f0; font-family: var(--font-mono); font-size: 11px; font-weight: 600; }
-.nexus-chart-series-line, .nexus-chart-series-glow { stroke-dasharray: 1; stroke-dashoffset: 1; animation: nexus-chart-draw .9s cubic-bezier(.2,.8,.2,1) var(--series-delay, 0ms) forwards; }
-.nexus-chart-series-line { stroke-width: 2.5; stroke-linecap: round; }
-.nexus-chart-series-glow { stroke-width: 9; stroke-linecap: round; opacity: .14; }
-.nexus-chart-series-point { opacity: 0; transform-box: fill-box; transform-origin: center; animation: nexus-chart-point .32s cubic-bezier(.2,.8,.2,1) calc(var(--series-delay, 0ms) + 650ms) forwards; }
+.nexus-financial-chart { display: grid; min-width: 0; gap: 10px; }
+.nexus-chart-series-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.nexus-chart-series-card { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--chart-color) 18%, transparent); border-radius: 9px; background: linear-gradient(145deg, color-mix(in srgb, var(--chart-color) 8%, transparent), rgb(14 19 33 / 76%)); padding: 8px 9px; }
+.nexus-chart-series-card > i { width: 3px; height: 27px; flex: 0 0 auto; border-radius: 99px; background: var(--chart-color); box-shadow: 0 0 11px color-mix(in srgb, var(--chart-color) 48%, transparent); }
+.nexus-chart-series-card > span { display: grid; min-width: 0; gap: 2px; }
+.nexus-chart-series-card small { overflow: hidden; color: #8d98ad; font-size: 8px; font-weight: 600; letter-spacing: .045em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
+.nexus-chart-series-card strong { overflow: hidden; color: #f0f3fb; font-family: var(--font-mono); font-size: 11px; font-weight: 650; letter-spacing: -.025em; text-overflow: ellipsis; white-space: nowrap; }
+.nexus-financial-plot { position: relative; height: 160px; min-width: 0; overflow: hidden; border: 1px solid rgb(147 163 198 / 11%); border-radius: 11px; background: radial-gradient(ellipse at 50% 0%, rgb(90 104 175 / 9%), transparent 58%), linear-gradient(180deg, rgb(8 13 25 / 30%), rgb(8 12 22 / 65%)); padding: 6px 5px 0; }
+.nexus-financial-chart.is-compact .nexus-chart-series-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.nexus-financial-chart.is-compact .nexus-chart-series-card { padding: 7px 8px; }
+.nexus-financial-chart.is-compact .nexus-financial-plot { height: 198px; }
+.nexus-chart-tooltip { min-width: 176px; border: 1px solid rgb(159 140 255 / 28%); border-radius: 11px; background: rgb(12 17 30 / 96%); padding: 10px 12px; box-shadow: 0 14px 36px rgb(0 0 0 / 42%), 0 0 20px rgb(94 74 219 / 12%); backdrop-filter: blur(14px); }
+.nexus-chart-tooltip-date { margin: 0 0 7px; color: #e5e9f4; font-size: 11px; font-weight: 650; }
+.nexus-chart-tooltip-values { display: grid; gap: 5px; }
+.nexus-chart-tooltip-row, .nexus-chart-tooltip-label { display: flex; align-items: center; }
+.nexus-chart-tooltip-row { justify-content: space-between; gap: 18px; }
+.nexus-chart-tooltip-label { gap: 7px; color: #9da7bb; font-size: 10px; }
+.nexus-chart-tooltip-label i { width: 6px; height: 6px; border-radius: 50%; background: var(--chart-color); box-shadow: 0 0 8px var(--chart-color); }
+.nexus-chart-tooltip-row strong { color: #f3f5fa; font-family: var(--font-mono); font-size: 10px; font-weight: 600; }
 .nexus-chart-empty { display: grid; min-height: 154px; place-items: center; overflow: hidden; border-radius: 8px; background: linear-gradient(180deg, rgb(10 17 31 / 34%), rgb(10 14 26 / 72%)); padding: 14px; }
 .nexus-chart-empty > p { margin: 0; color: #8791a8; text-align: center; font-size: 10px; }
 .nexus-panel-link { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; color: #9383ff; font-size: 9px; font-weight: 600; transition: color .2s ease; }.nexus-panel-link:hover { color: #d7ceff; }
@@ -127,11 +138,7 @@
 .nexus-production-icon { display: grid; width: 34px; height: 34px; place-items: center; filter: drop-shadow(0 0 9px currentcolor); }.nexus-production-label { margin-top: 4px; color: #b2b9c9; font-size: 9px; }.nexus-production-stats strong { margin-top: 3px; color: #f3f5fa; font-size: 15px; }.nexus-production-stats small { margin-top: 2px; color: #727d91; font-size: 8px; }
 .nexus-production-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px; border-top: 1px solid rgb(147 163 198 / 12%); padding-top: 9px; color: #788196; font-size: 8px; }.nexus-production-footer > span:first-child { display: inline-flex; align-items: center; gap: 6px; color: #b6bdcc; }
 .nexus-production-footer .nexus-status-dot { width: 6px; height: 6px; }
-.nexus-event-list { display: grid; }
-.nexus-event-row { display: flex; min-width: 0; align-items: center; gap: 8px; border-bottom: 1px solid rgb(147 163 198 / 9%); padding: 10px 2px; color: #c0c6d4; text-align: left; font-size: 9px; transition: color .2s ease, padding .2s ease; }.nexus-event-row:hover { padding-left: 6px; color: #fff; }.nexus-event-row time { flex: 0 0 auto; color: #818a9e; font-size: 8px; }
-.nexus-event-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: #ff9a49; box-shadow: 0 0 8px currentcolor; }.nexus-event-dot-1 { color: #20d4bd; background: #20d4bd; }.nexus-event-dot-2 { color: #54a5ff; background: #54a5ff; }.nexus-event-dot-3 { color: #a77cff; background: #a77cff; }
-.nexus-event-empty { display: flex; align-items: center; gap: 7px; padding: 19px 2px; color: #8992a7; text-align: left; font-size: 9px; }.nexus-event-empty svg:first-child { flex: 0 0 auto; color: #7d8fff; }
-.nexus-bottom-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.nexus-bottom-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .nexus-tasks-panel, .nexus-projects-panel, .nexus-ai-panel, .nexus-actions-panel { padding: 12px; }
 .nexus-task-progress { display: flex; align-items: center; gap: 11px; }
 .nexus-progress-ring { position: relative; display: grid; width: 54px; height: 54px; flex: 0 0 auto; place-items: center; border-radius: 50%; background: conic-gradient(#23d9ae var(--progress), rgb(255 255 255 / 9%) 0); }
@@ -167,9 +174,6 @@
 @keyframes nexus-spark-rise { from { transform: scaleY(.1); transform-origin: bottom; opacity: .3; } to { transform: scaleY(1); transform-origin: bottom; opacity: 1; } }
 @keyframes nexus-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
 @keyframes nexus-window-glow { from { opacity: .3; } to { opacity: .9; } }
-@keyframes nexus-chart-draw { to { stroke-dashoffset: 0; } }
-@keyframes nexus-chart-point { from { opacity: 0; transform: scale(.35); } to { opacity: 1; transform: scale(1); } }
-
 @media (max-width: 1120px) {
   .nexus-layout { grid-template-columns: 70px minmax(0, 1fr); }
   .nexus-sidebar { align-items: center; padding-inline: 8px; }
@@ -180,8 +184,6 @@
   .nexus-side-badge { position: absolute; top: 0; right: 0; width: 14px; height: 14px; font-size: 8px; }
   .nexus-profile { justify-content: center; }
   .nexus-middle-grid { grid-template-columns: minmax(0, 1.4fr) minmax(190px, 1fr); }
-  .nexus-events-panel { grid-column: 1 / -1; }
-  .nexus-event-list { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }
 }
 @media (max-width: 760px) {
   .nexus-layout { display: block; }
@@ -207,10 +209,11 @@
   .nexus-hero-time strong { font-size: 25px; }
   .nexus-company-chip { min-height: 31px; }
   .nexus-company-chip strong { max-width: 105px; }
+  .nexus-chart-series-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .nexus-chart-series-card { padding: 7px 8px; }
+  .nexus-financial-plot { height: 140px; }
   .nexus-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .nexus-middle-grid { grid-template-columns: minmax(0, 1fr); }
-  .nexus-events-panel { grid-column: auto; }
-  .nexus-event-list { grid-template-columns: minmax(0, 1fr); }
   .nexus-bottom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 480px) {
@@ -232,6 +235,9 @@
   .nexus-footer { flex-direction: column; }
   .nexus-refresh-card { grid-template-columns: 34px minmax(0, 1fr) auto; gap: 8px; padding: 10px; }
   .nexus-refresh-icon { width: 32px; height: 32px; }
+  .nexus-chart-panel .nexus-panel-heading { align-items: flex-start; flex-wrap: wrap; }
+  .nexus-chart-panel .nexus-panel-heading > div:last-child { width: 100%; justify-content: flex-start; }
+  .nexus-chart-panel .nexus-panel-heading .nexus-select { min-width: 112px; max-width: none; }
   .nexus-refresh-select { max-width: 112px; padding-inline: 6px; font-size: 9px; }
 }
 
@@ -267,7 +273,7 @@
 .sales-profit-chart-panel { min-height:320px; }
 .sales-profit-legend { display:flex;align-items:center;gap:5px;color:#929bb0;font-size:8px; }
 .sales-profit-legend span { width:7px;height:7px;margin-left:5px;border-radius:50%; }
-.sales-profit-revenue { background:#579cff; }.sales-profit-expense { background:#f29a67; }.sales-profit-profit { background:#28d7a3; }
+.sales-profit-payment { background:#39ff88;box-shadow:0 0 7px #39ff88; }.sales-profit-expense { background:#ff365e;box-shadow:0 0 7px #ff365e; }.sales-profit-invoiced { background:#315bff;box-shadow:0 0 7px #315bff; }
 .sales-profit-skeleton { min-height:220px;border-radius:10px;background:linear-gradient(90deg,rgba(255,255,255,.04),rgba(255,255,255,.09),rgba(255,255,255,.04));background-size:220% 100%;animation:sales-profit-shimmer 1.2s linear infinite; }
 @keyframes sales-profit-shimmer { to { background-position:-220% 0; } }
 .sales-profit-empty { display:grid;min-height:180px;place-items:center;align-content:center;gap:8px;border:1px dashed rgba(148,163,184,.12);border-radius:10px;color:#7f899c;text-align:center;font-size:10px; }

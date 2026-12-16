@@ -1,9 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   Activity, ArrowUpRight, BadgeDollarSign, Bell, BellRing, BookOpen, Building2,
   CalendarDays, Check, CheckCircle2, Circle, ClipboardList, Clock3, Copy, ExternalLink, Files,
-  Factory, FilePlus2, FlaskConical, Gauge, LayoutDashboard, Lightbulb, Package, Plus, RefreshCw,
+  Factory, FilePlus2, Gauge, LayoutDashboard, Lightbulb, Package, Plus, RefreshCw,
   Search, Settings2, Sparkles, Target, Trash2, Users, X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -12,6 +12,10 @@ import { api, apiError } from "@/lib/api";
 import { companyProfileName } from "@/lib/company";
 import { fmtDate, fmtMoney, newKey, today, TZ } from "@/lib/format";
 import { nexusBusinessAccess } from "@/lib/nexusPermissions.mjs";
+import { hasFinancialActivity, salesProfitChartData } from "@/lib/salesProfitChart.mjs";
+import {
+  Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
+} from "recharts";
 import {
   NEXUS_PROMPT_CATEGORIES,
   NEXUS_QUICK_ACTIONS,
@@ -22,9 +26,8 @@ import "./Nexus.css";
 import SalesProfit from "@/pages/SalesProfit";
 import Projects from "@/pages/Projects";
 const Calendar = lazy(() => import("@/pages/Calendar"));
-const PriceLab = lazy(() => import("@/pages/PriceLab"));
 const DocumentVault = lazy(() => import("@/pages/DocumentVault"));
-const NEXUS_TABS = new Set(["overview", "sales-profit", "price-lab", "business", "projects", "ai", "personal", "calendar", "documents"]);
+const NEXUS_TABS = new Set(["overview", "sales-profit", "business", "projects", "ai", "personal", "calendar", "documents"]);
 
 const PERIODS = [
   ["today", "Today"],
@@ -32,6 +35,12 @@ const PERIODS = [
   ["month", "This month"],
   ["year", "This year"],
   ["custom", "Custom"],
+];
+const FINANCIAL_SERIES = [
+  { key: "payments", label: "Payments", color: "#39ff88", fill: 0.3 },
+  { key: "expenses", label: "Expenses", color: "#ff456b", fill: 0.24 },
+  { key: "invoiced", label: "Invoiced", color: "#4b78ff", fill: 0.25 },
+  { key: "grv", label: "GRV purchases", color: "#b194ff", fill: 0.22 },
 ];
 const INPUT_CLASS = "w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-sm text-slate-100 outline-none transition placeholder:text-slate-500 focus:border-violet-400/60 focus:ring-2 focus:ring-violet-400/10";
 const PANEL_CLASS = "rounded-2xl border border-white/[0.08] bg-[#111522]/90 shadow-[0_16px_50px_rgba(0,0,0,0.18)]";
@@ -83,6 +92,13 @@ function timeLabel(value) {
 function amountOrUnavailable(value) {
   if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) return null;
   return fmtMoney(value);
+}
+
+function updateBusinessMetrics(business, update) {
+  return Object.fromEntries(Object.entries(business).map(([key, value]) => [
+    key,
+    value && typeof value === "object" && !Array.isArray(value) ? update(value) : value,
+  ]));
 }
 
 function SectionHeading({ eyebrow, title, action }) {
@@ -161,37 +177,108 @@ function MetricCard({ metric, onRefresh, refreshing }) {
   );
 }
 
-function FinancialBarChart({ data }) {
-  const rows = data.filter((item) => Number.isFinite(item.amount));
-  const maximum = Math.max(1, ...rows.map((item) => Math.abs(item.amount)));
-  const ticks = [0, 0.25, 0.5, 0.75, 1];
-  const chartKey = rows.map((item) => `${item.name}:${item.amount}`).join("|");
-  const colors = ["#9b8cff", "#39d9bd", "#ffae6b", "#63b8ff"];
+function compactMoney(value) {
+  const amount = Number(value);
+  const absolute = Math.abs(amount);
+  const sign = amount < 0 ? "-" : "";
+  if (absolute >= 1_000_000) return `${sign}R${(absolute / 1_000_000).toFixed(1)}m`;
+  if (absolute >= 10_000) return `${sign}R${Math.round(absolute / 1_000)}k`;
+  if (absolute >= 1_000) return `${sign}R${(absolute / 1_000).toFixed(1)}k`;
+  return `${sign}R${Math.round(absolute)}`;
+}
+
+function FinancialChartTooltip({ active, payload, label }) {
+  if (!active || !Array.isArray(payload) || !payload.length) return null;
+  const values = payload.filter((entry) => (
+    entry.value !== null
+    && entry.value !== undefined
+    && Number.isFinite(Number(entry.value))
+  ));
+  if (!values.length) return null;
   return (
-    <div className="overflow-x-auto">
-      <svg key={chartKey} viewBox={`0 0 760 ${Math.max(158, rows.length * 42 + 36)}`} role="img" aria-label="Financial totals for the selected period" className="nexus-financial-chart h-auto min-w-[560px] w-full">
-        <title>Financial totals for the selected period</title>
-        {ticks.map((tick) => {
-          const x = 170 + tick * 470;
-          return <g key={tick}><line className="nexus-chart-gridline" x1={x} y1="8" x2={x} y2={rows.length * 42 + 8} strokeDasharray={tick === 0 ? undefined : "3 5"} /><text className="nexus-chart-tick" x={x} y={rows.length * 42 + 27} textAnchor="middle">{fmtMoney(maximum * tick).replace(".00", "")}</text></g>;
-        })}
-        {rows.map((item, index) => {
-          const y = 16 + index * 42;
-          const width = Math.abs(item.amount) / maximum * 450;
-          const color = item.amount < 0 ? "#fb7185" : colors[index % colors.length];
-          return (
-            <g key={item.name} style={{ "--series-delay": `${index * 90}ms` }}>
-              <text className="nexus-chart-label" x="0" y={y + 13}>{item.name}</text>
-              <line className="nexus-chart-series-glow" x1="170" y1={y + 9} x2={170 + width} y2={y + 9} pathLength="1" stroke={color}>
-                <title>{`${item.name}: ${fmtMoney(item.amount)}`}</title>
-              </line>
-              <line className="nexus-chart-series-line" x1="170" y1={y + 9} x2={170 + width} y2={y + 9} pathLength="1" stroke={color} style={{ filter: `drop-shadow(0 0 4px ${color})` }} />
-              <circle className="nexus-chart-series-point" cx={170 + width} cy={y + 9} r="3.5" fill={color} style={{ filter: `drop-shadow(0 0 5px ${color})` }} />
-              <text className="nexus-chart-value" x={Math.min(646, 178 + width)} y={y + 13}>{fmtMoney(item.amount)}</text>
-            </g>
-          );
-        })}
-      </svg>
+    <div className="nexus-chart-tooltip">
+      <p className="nexus-chart-tooltip-date">{label}</p>
+      <div className="nexus-chart-tooltip-values">
+        {values.map((entry) => (
+          <div className="nexus-chart-tooltip-row" key={entry.dataKey}>
+            <span className="nexus-chart-tooltip-label"><i style={{ "--chart-color": entry.color }} />{entry.name}</span>
+            <strong>{fmtMoney(Number(entry.value))}</strong>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function FinancialTrendChart({ data, compact = false }) {
+  const chartId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const totals = data.reduce((result, row) => {
+    FINANCIAL_SERIES.forEach(({ key }) => { result[key] += Number(row[key]) || 0; });
+    return result;
+  }, Object.fromEntries(FINANCIAL_SERIES.map(({ key }) => [key, 0])));
+
+  return (
+    <div className={`nexus-financial-chart ${compact ? "is-compact" : ""}`}>
+      <div className="nexus-chart-series-summary" role="group" aria-label="Financial totals for selected period">
+        {FINANCIAL_SERIES.map((series) => (
+          <div className="nexus-chart-series-card" key={series.key} style={{ "--chart-color": series.color }}>
+            <i aria-hidden="true" />
+            <span><small>{series.label}</small><strong>{fmtMoney(totals[series.key])}</strong></span>
+          </div>
+        ))}
+      </div>
+      <div className="nexus-financial-plot">
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart data={data} margin={{ top: 18, right: 12, left: -13, bottom: 4 }}>
+          <defs>
+            {FINANCIAL_SERIES.map((series) => (
+              <linearGradient key={series.key} id={`${chartId}-${series.key}`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={series.color} stopOpacity={series.fill} />
+                <stop offset="78%" stopColor={series.color} stopOpacity={series.fill * 0.28} />
+                <stop offset="100%" stopColor={series.color} stopOpacity={0} />
+              </linearGradient>
+            ))}
+          </defs>
+          <CartesianGrid stroke="rgba(148,163,184,.11)" strokeDasharray="3 7" vertical={false} />
+          <XAxis
+            dataKey="date"
+            axisLine={false}
+            tickLine={false}
+            tick={{ fill: "#8e9ab1", fontSize: 10, fontWeight: 500 }}
+            tickMargin={12}
+            minTickGap={24}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            axisLine={false}
+            tickLine={false}
+            tick={{ fill: "#8792a9", fontSize: 10 }}
+            tickFormatter={compactMoney}
+            tickMargin={10}
+            width={58}
+          />
+          <Tooltip content={<FinancialChartTooltip />} cursor={{ stroke: "rgba(201,211,235,.42)", strokeDasharray: "4 5", strokeWidth: 1 }} />
+          {FINANCIAL_SERIES.map((series) => (
+            <Area
+              key={series.key}
+              type="monotone"
+              dataKey={series.key}
+              name={series.label}
+              stroke={series.color}
+              fill={`url(#${chartId}-${series.key})`}
+              strokeWidth={2.4}
+              strokeLinecap="round"
+              activeDot={{ r: 5, stroke: "#080b14", strokeWidth: 2, fill: series.color }}
+              dot={data.length === 1 ? { r: 3, stroke: "#080b14", strokeWidth: 1.5, fill: series.color } : false}
+              isAnimationActive
+              animationDuration={850}
+              animationEasing="ease-out"
+              connectNulls={false}
+            />
+          ))}
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
     </div>
   );
 }
@@ -318,6 +405,11 @@ export default function Nexus() {
     () => rangeForPeriod(period, customStart, customEnd),
     [period, customStart, customEnd],
   );
+  const invalidCustomRange = period === "custom" && (
+    !dateRange.start_date
+    || !dateRange.end_date
+    || dateRange.start_date > dateRange.end_date
+  );
 
   const refreshBusiness = useCallback(async () => {
     if (inFlight.current) {
@@ -333,54 +425,57 @@ export default function Nexus() {
       label, value, detail, icon, updatedAt, error: error || "", loading: false, ...extra,
     });
 
-    if (period === "custom" && (
-      !dateRange.start_date
-      || !dateRange.end_date
-      || dateRange.start_date > dateRange.end_date
-    )) {
+    if (invalidCustomRange) {
       inFlight.current = false;
       setRefreshing(false);
-      toast.error("Choose a valid business reporting date range.");
       return;
     }
 
-    setBusiness((current) => Object.fromEntries(
-      Object.entries(current).map(([key, metric]) => [key, { ...metric, loading: true, error: "" }]),
+    setBusiness((current) => updateBusinessMetrics(
+      current,
+      (metric) => ({ ...metric, loading: true, error: "" }),
     ));
 
     try {
       if (access.owner) {
         const params = period === "custom"
-          ? { ...dateRange }
+          ? { period, ...dateRange }
           : { period };
-        const [dashboard, productionResult, grvResult] = await Promise.all([
-          api.getUncached("/dashboard", params),
+        const [dashboardResult, financialReport, productionResult, grvResult] = await Promise.all([
+          api.getUncached("/dashboard", params)
+            .then((value) => ({ value }), (error) => ({ error })),
+          api.getUncached("/reports/financial", {
+            period: "custom",
+            ...dateRange,
+            mode: "expenses_only",
+            company_id: companyId,
+          }),
           api.getUncached("/production/daily", { page: 1, page_size: 1 })
             .then((value) => ({ value }), (error) => ({ error })),
           api.getUncached("/grvs/dashboard", { date_from: dateRange.start_date, date_to: dateRange.end_date })
             .then((value) => ({ value }), (error) => ({ error })),
         ]);
+        const dashboard = dashboardResult.value || {};
+        const finance = financialReport?.summary;
+        if (!finance || typeof finance !== "object") {
+          throw new Error("The financial report returned no summary for this company and date range.");
+        }
         const updatedAt = new Date().toISOString();
-        const periodFinance = period === "week"
-          ? dashboard.week_profit
-          : period === "month" ? dashboard.month_profit : {};
-        const finance = { ...periodFinance, ...(dashboard.period_profit || {}) };
-        fulfilled.push("owner-dashboard");
-        const chart = [
-          ["Invoiced", finance.total_invoiced ?? dashboard.total_invoiced],
-          ["Received", finance.revenue],
-          ["Expenses", finance.expenses],
-          ["GRV purchases", finance.grv_expenses],
-        ].filter(([, value]) => value !== null && value !== undefined && Number.isFinite(Number(value)))
-          .map(([name, value]) => ({ name, amount: Number(value) }));
+        fulfilled.push("owner-financial-report");
         const nextBusiness = {
-          sales: decorate("Total invoiced", amountOrUnavailable(finance.total_invoiced), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
-          revenue: decorate("Payments received", amountOrUnavailable(finance.revenue), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
+          sales: decorate("Total invoiced", amountOrUnavailable(finance.total_invoices), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
+          revenue: decorate("Payments received", amountOrUnavailable(finance.payments_received), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
           expenses: decorate("Expenses", amountOrUnavailable(finance.expenses), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
-          grvPurchases: decorate("GRV purchases", amountOrUnavailable(finance.grv_expenses), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
-          outstanding: decorate("Outstanding balance", amountOrUnavailable(dashboard.outstanding), "Current balance", undefined, updatedAt),
-          stock: decorate("Finished stock", dashboard.finished_stock, "Current quantity", undefined, updatedAt),
-          lowStock: decorate("Low stock alerts", Array.isArray(dashboard.low_stock) ? dashboard.low_stock.length : null, "Items requiring attention", undefined, updatedAt, "", { warning: Boolean(dashboard.low_stock?.length) }),
+          grvPurchases: decorate("GRV purchases", amountOrUnavailable(finance.grv), PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
+          outstanding: dashboardResult.error
+            ? decorate("Outstanding balance", null, "Current balance", undefined, null, apiError(dashboardResult.error))
+            : decorate("Outstanding balance", amountOrUnavailable(dashboard.outstanding), "Current balance", undefined, updatedAt),
+          stock: dashboardResult.error
+            ? decorate("Finished stock", null, "Current quantity", undefined, null, apiError(dashboardResult.error))
+            : decorate("Finished stock", dashboard.finished_stock, "Current quantity", undefined, updatedAt),
+          lowStock: dashboardResult.error
+            ? decorate("Low stock alerts", null, "Items requiring attention", undefined, null, apiError(dashboardResult.error))
+            : decorate("Low stock alerts", Array.isArray(dashboard.low_stock) ? dashboard.low_stock.length : null, "Items requiring attention", undefined, updatedAt, "", { warning: Boolean(dashboard.low_stock?.length) }),
           production: productionResult.error
             ? decorate("Production this month", null, "Reported production blocks", undefined, null, apiError(productionResult.error))
             : decorate("Production this month", Number(productionResult.value.month?.total_blocks ?? 0).toLocaleString(), "Reported production blocks", undefined, updatedAt),
@@ -396,7 +491,7 @@ export default function Nexus() {
               status: invoice.status,
             }))
             : [],
-          chart,
+          trendChart: salesProfitChartData(financialReport.daily, period),
         };
         setBusiness((current) => {
           if (productionResult.error && current.production) {
@@ -472,13 +567,15 @@ export default function Nexus() {
     } catch (error) {
       const message = apiError(error);
       setBusinessError(message);
-      setBusiness((current) => Object.fromEntries(
-        Object.entries(current).map(([key, metric]) => [key, { ...metric, loading: false, error: message }]),
+      setBusiness((current) => updateBusinessMetrics(
+        current,
+        (metric) => ({ ...metric, loading: false, error: message }),
       ));
       toast.error(`Business data refresh failed: ${message}`);
     } finally {
-      setBusiness((current) => Object.fromEntries(
-        Object.entries(current).map(([key, metric]) => [key, { ...metric, loading: false }]),
+      setBusiness((current) => updateBusinessMetrics(
+        current,
+        (metric) => ({ ...metric, loading: false }),
       ));
       setRefreshing(false);
       inFlight.current = false;
@@ -487,12 +584,13 @@ export default function Nexus() {
         window.setTimeout(() => latestRefresh.current?.(), 0);
       }
     }
-  }, [access, dateRange, period]);
+  }, [access, companyId, dateRange, invalidCustomRange, period]);
   latestRefresh.current = refreshBusiness;
 
   useEffect(() => {
+    if (invalidCustomRange) return;
     void refreshBusiness();
-  }, [refreshBusiness, companyId]);
+  }, [refreshBusiness, companyId, invalidCustomRange]);
 
   useEffect(() => {
     if (!userId || activeTab !== "overview") return undefined;
@@ -624,7 +722,12 @@ export default function Nexus() {
   const clockText = clock.toLocaleTimeString("en-ZA", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
   const greetingHour = Number(new Intl.DateTimeFormat("en-ZA", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(clock));
   const dueTasks = prefs.tasks.filter((task) => !task.done && task.dueDate && task.dueDate <= today()).length;
-  const authorizedProfiles = profiles.filter((profile) => profile.id === companyId || (user?.company_ids || []).includes(profile.id));
+  const authorizedProfiles = [...new Set(user?.company_ids?.length ? user.company_ids : [companyId])]
+    .filter(Boolean)
+    .map((id) => profiles.find((profile) => profile.id === id) || {
+      id,
+      name: companyProfileName(id),
+    });
 
   const toggleTask = (taskId) => updatePrefs((current) => ({
     ...current,
@@ -694,6 +797,7 @@ export default function Nexus() {
   const metrics = access.owner ? ownerMetrics : nonOwnerMetrics;
   const availableMetrics = metrics.filter((key) => business[key]);
   const allBusinessDenied = !access.owner && accessibleKeys.length === 0;
+  const invalidTrendChartData = business.trendChart !== undefined && !Array.isArray(business.trendChart);
 
   const renderBusiness = () => (
     <section className="space-y-5">
@@ -718,7 +822,7 @@ export default function Nexus() {
                 </>}
               </>
             )}
-            <SmallButton onClick={() => void refreshBusiness()} disabled={refreshing}>
+            <SmallButton onClick={() => void refreshBusiness()} disabled={refreshing || invalidCustomRange}>
               <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} /> Refresh
             </SmallButton>
           </div>
@@ -733,16 +837,25 @@ export default function Nexus() {
       ) : (
         <>
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {availableMetrics.map((key) => (
+            {invalidCustomRange ? (
+              <div className={`${PANEL_CLASS} col-span-full p-6 text-sm text-amber-200`} role="alert">
+                The end date must be on or after the start date.
+              </div>
+            ) : availableMetrics.map((key) => (
               <MetricCard key={key} metric={business[key]} refreshing={refreshing} onRefresh={() => void refreshBusiness()} />
             ))}
-            {!availableMetrics.length && (
+            {!invalidCustomRange && !availableMetrics.length && (
               <div className={`${PANEL_CLASS} col-span-full p-6 text-sm text-slate-400`} role="status">
                 {refreshing ? "Loading authorized business data…" : businessError ? `Business data unavailable: ${businessError}` : lastRefreshAttempt ? "Business data is currently unavailable." : "Select a period and refresh to load business data."}
               </div>
             )}
           </div>
-          {access.owner && business.chart?.length > 0 && (
+          {access.owner && invalidTrendChartData && (
+            <div className={`${PANEL_CLASS} p-4 text-sm text-rose-200`} role="alert">
+              The financial report returned an unsupported chart format. Refresh or try another period.
+            </div>
+          )}
+          {access.owner && !invalidCustomRange && hasFinancialActivity(business.trendChart) && (
             <div className={`${PANEL_CLASS} p-4 sm:p-5`}>
               <div className="mb-4 flex items-center justify-between gap-4">
                 <div>
@@ -751,7 +864,7 @@ export default function Nexus() {
                 </div>
                 <span className="text-[10px] text-slate-500">South African rand</span>
               </div>
-              <FinancialBarChart data={business.chart} />
+              <FinancialTrendChart data={business.trendChart} compact />
             </div>
           )}
           {access.owner && business.recentInvoices?.length > 0 && (
@@ -1004,7 +1117,6 @@ export default function Nexus() {
     const openTasks = prefs.tasks.filter((task) => !task.done);
     const completedTasks = prefs.tasks.length - openTasks.length;
     const taskProgress = prefs.tasks.length ? Math.round((completedTasks / prefs.tasks.length) * 100) : 0;
-    const upcomingEvents = prefs.events.filter((event) => event.date >= today()).slice(0, 4);
     const actionIcons = {
       "erp-invoices": FilePlus2,
       "erp-orders": ClipboardList,
@@ -1018,7 +1130,11 @@ export default function Nexus() {
         {visibleWidgets.includes("business") && <section className="nexus-metric-grid" aria-label="Business summary">
           {metricKeys.map((key) => {
             const config = metricConfig[key];
-            const metric = business[key] || {
+            const metric = invalidCustomRange ? {
+              label: config.label,
+              value: null,
+              detail: "End date must be on or after start date.",
+            } : business[key] || {
               label: config.label,
               value: null,
               detail: config.detail,
@@ -1055,19 +1171,27 @@ export default function Nexus() {
                 <span className="nexus-heading-icon nexus-icon-violet"><Activity size={17} /></span>
                 <div><h2>Business performance</h2><p>{PERIODS.find(([id]) => id === period)?.[1]} · {dateRange.start_date} – {dateRange.end_date}</p></div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 {access.owner && <select value={period} onChange={(event) => setPeriod(event.target.value)} aria-label="Business reporting period" className="nexus-select">
                   {PERIODS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                 </select>}
-                <button type="button" onClick={() => void refreshBusiness()} disabled={refreshing} aria-label="Refresh business performance" className="nexus-icon-button"><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} /></button>
+                {access.owner && period === "custom" && <>
+                  <input aria-label="Period start date" type="date" value={customStart} onChange={(event) => setCustomStart(event.target.value)} className="nexus-select w-[132px] max-w-none" />
+                  <input aria-label="Period end date" type="date" value={customEnd} onChange={(event) => setCustomEnd(event.target.value)} className="nexus-select w-[132px] max-w-none" />
+                </>}
+                <button type="button" onClick={() => void refreshBusiness()} disabled={refreshing || invalidCustomRange} aria-label="Refresh business performance" className="nexus-icon-button"><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} /></button>
               </div>
             </div>
-            {access.owner && business.chart?.length > 0 ? (
-              <FinancialBarChart data={business.chart} />
+            {access.owner && !invalidCustomRange && hasFinancialActivity(business.trendChart) ? (
+              <FinancialTrendChart data={business.trendChart} />
             ) : (
               <div className="nexus-chart-empty">
-                <p role={businessError ? "alert" : "status"}>
-                  {refreshing
+                <p role={invalidCustomRange || businessError || invalidTrendChartData ? "alert" : "status"}>
+                  {invalidCustomRange
+                    ? "The end date must be on or after the start date."
+                    : invalidTrendChartData
+                    ? "The financial report returned an unsupported chart format. Refresh or try another period."
+                    : refreshing
                     ? "Loading verified ERP data…"
                     : businessError
                       ? `Could not load financial performance: ${businessError}`
@@ -1098,30 +1222,7 @@ export default function Nexus() {
             {businessError && <p role="status" className="mt-3 text-[11px] text-rose-300">{businessError}</p>}
           </article>}
 
-          {visibleWidgets.includes("personal") && <article className="nexus-panel nexus-events-panel">
-            <div className="nexus-panel-heading">
-              <div className="flex items-center gap-2.5"><span className="nexus-heading-icon nexus-icon-blue"><CalendarDays size={17} /></span><div><h2>Upcoming events</h2><p>Your personal schedule</p></div></div>
-              <button type="button" onClick={() => goToTab("personal")} className="nexus-panel-link">View all <ArrowUpRight size={13} /></button>
-            </div>
-            <div className="nexus-event-list">
-              {upcomingEvents.map((event, index) => (
-                <button type="button" key={event.id} onClick={() => goToTab("personal")} className="nexus-event-row">
-                  <span className={`nexus-event-dot nexus-event-dot-${index % 4}`} />
-                  <span className="min-w-0 flex-1 truncate">{event.title}</span>
-                  <time dateTime={event.date}>{dateLabel(event.date)}</time>
-                </button>
-              ))}
-              {!upcomingEvents.length && (
-                <button type="button" onClick={() => goToTab("personal")} className="nexus-event-empty">
-                  <CalendarDays size={17} /><span>No events scheduled. Add a reminder in Personal.</span><ArrowUpRight size={13} />
-                </button>
-              )}
-            </div>
-          </article>}
-        </section>}
-
-        <section className="nexus-bottom-grid">
-          {visibleWidgets.includes("personal") && <article style={{ order: prefs.widgetOrder.indexOf("personal") }} className="nexus-panel nexus-tasks-panel">
+          {visibleWidgets.includes("personal") && <article className="nexus-panel nexus-tasks-panel">
             <div className="nexus-panel-heading">
               <div className="flex items-center gap-2.5"><span className="nexus-heading-icon nexus-icon-blue"><Target size={17} /></span><div><h2>My tasks & personal</h2><p>{openTasks.length} open · {dueTasks} due</p></div></div>
               <button type="button" onClick={() => goToTab("personal")} className="nexus-panel-link">Open <ArrowUpRight size={13} /></button>
@@ -1139,7 +1240,9 @@ export default function Nexus() {
             </div>
             <button type="button" onClick={() => goToTab("personal")} className="nexus-add-task"><Plus size={14} /> Add task</button>
           </article>}
+        </section>}
 
+        <section className="nexus-bottom-grid">
           {visibleWidgets.includes("projects") && <article style={{ order: prefs.widgetOrder.indexOf("projects") }} className="nexus-panel nexus-projects-panel">
             <div className="nexus-panel-heading">
               <div className="flex items-center gap-2.5"><span className="nexus-heading-icon nexus-icon-violet"><Lightbulb size={17} /></span><div><h2>My projects</h2><p>{dashboardProjects.length} personal projects</p></div></div>
@@ -1197,7 +1300,6 @@ export default function Nexus() {
     ["overview", "Dashboard", LayoutDashboard],
     ["documents", "Doc", Files],
     ["sales-profit", "Sales & Profit", BadgeDollarSign],
-    ["price-lab", "Price Lab", FlaskConical],
     ["business", "Business intelligence", Activity],
     ["projects", "Projects", Circle],
     ["ai", "AI Hub", Sparkles],
@@ -1275,9 +1377,28 @@ export default function Nexus() {
                 </div>
               )}
             </div>
+            {user?.can_switch_company && !user?.is_worker && authorizedProfiles.length > 1 && (
+              <label className="flex min-w-0 max-w-[108px] items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2 py-2 text-xs text-slate-400 sm:max-w-48 sm:gap-2 sm:px-3">
+                <Building2 size={15} className="shrink-0 text-violet-300" />
+                <span className="sr-only">Active company</span>
+                <select
+                  aria-label="Active company"
+                  value={companyId}
+                  disabled={switchingCompany}
+                  onChange={(event) => void changeCompany(event.target.value)}
+                  className="min-w-0 max-w-[66px] bg-transparent text-[10px] text-slate-200 outline-none disabled:opacity-50 sm:max-w-36 sm:text-xs"
+                >
+                  {authorizedProfiles.map((profile) => (
+                    <option key={profile.id} value={profile.id} className="bg-[#151a29]">
+                      {profile.name || companyProfileName(profile.id)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <div className="nexus-live-status"><i /> Live <small>Updated {timeLabel(lastRefresh)}</small></div>
             <button type="button" onClick={() => window.dispatchEvent(new CustomEvent("erp:open-notifications"))} aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ""}`} className="nexus-toolbar-icon"><Bell size={17} />{unreadNotifications > 0 && <span>{unreadNotifications > 9 ? "9+" : unreadNotifications}</span>}</button>
-            <button type="button" onClick={() => void refreshBusiness()} disabled={refreshing} aria-label="Refresh NEXUS business data" title="Refresh business data" className="nexus-toolbar-icon"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""} /></button>
+            <button type="button" onClick={() => void refreshBusiness()} disabled={refreshing || invalidCustomRange} aria-label="Refresh NEXUS business data" title="Refresh business data" className="nexus-toolbar-icon"><RefreshCw size={16} className={refreshing ? "animate-spin" : ""} /></button>
             <button type="button" onClick={() => setLayoutOpen((open) => !open)} aria-label="Dashboard settings" className="nexus-toolbar-icon"><Settings2 size={16} /></button>
           </header>
 
@@ -1306,14 +1427,6 @@ export default function Nexus() {
                   <span className="nexus-hero-eyebrow"><Sparkles size={13} /> Your command center</span>
                   <h1>{greetingFor(greetingHour)}, {greetingName}<span>!</span></h1>
                   <p>Here’s your business and personal overview for today.</p>
-                  <div className="nexus-company-selector" aria-label="Select company">
-                    <span className="nexus-company-label">Select company:</span>
-                    {(authorizedProfiles.length ? authorizedProfiles : [{ id: companyId, name: companyProfileName(companyId) }]).map((profile, index) => (
-                      <button type="button" key={profile.id} disabled={switchingCompany || profile.id === companyId} onClick={() => void changeCompany(profile.id)} className={`nexus-company-chip nexus-company-chip-${index % 4} ${profile.id === companyId ? "is-selected" : ""}`}>
-                        <Building2 size={16} /><span><strong>{profile.name || companyProfileName(profile.id)}</strong><small>{profile.id === companyId ? "Active company" : "Switch company"}</small></span>
-                      </button>
-                    ))}
-                  </div>
                 </div>
                 <div className="nexus-hero-time"><span>Innovation.<br />Efficiency.<br />Growth.</span><small>{dateText}</small><strong>{clockText}</strong></div>
               </section>
@@ -1324,11 +1437,6 @@ export default function Nexus() {
           {activeTab === "documents" && <section className="nexus-tab-content"><Suspense fallback={<div className="nexus-calendar-status">Loading documents…</div>}><DocumentVault embedded /></Suspense></section>}
           {activeTab === "personal" && <section className="nexus-tab-content">{renderPersonal()}</section>}
           {activeTab === "calendar" && <section className="nexus-tab-content"><Suspense fallback={<div className="nexus-calendar-status">Loading calendar…</div>}><Calendar timezone={user?.timezone || "Africa/Johannesburg"} /></Suspense></section>}
-          {activeTab === "price-lab" && <section className="nexus-tab-content"><Suspense fallback={<div className="nexus-calendar-status">Loading Price Lab…</div>}><PriceLab
-            companyId={companyId}
-            profiles={authorizedProfiles.length ? authorizedProfiles : [{ id: companyId, name: companyProfileName(companyId) }]}
-            onCompanyChange={changeCompany}
-          /></Suspense></section>}
           {activeTab === "projects" && <section className="nexus-tab-content"><Projects /></section>}
           {activeTab === "ai" && <section className="nexus-tab-content">{renderAIHub()}</section>}
           {activeTab === "business" && <section className="nexus-tab-content">{renderBusiness()}</section>}
