@@ -7,6 +7,7 @@ export const NEXUS_BUSINESS_SECTIONS = {
 export function isNexusGlobalOwner(user) {
   return Boolean(
     user?.is_primary_owner
+    && user?.is_owner
     && !user?.is_worker
     && user?.company_ids?.includes("superiqfoam"),
   );

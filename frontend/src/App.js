@@ -10,6 +10,7 @@ import { pageLoaders } from "@/lib/pageLoaders";
 import { api } from "@/lib/api";
 import { today, TZ } from "@/lib/format";
 import { createDailyReportPdf } from "@/lib/dailyReportPdf";
+import { isNexusGlobalOwner } from "@/lib/nexusPermissions.mjs";
 
 const AuthCallback = lazy(() => import("@/pages/AuthCallback"));
 const Login = lazy(() => import("@/pages/Login"));
@@ -274,6 +275,13 @@ function GlobalOwnerOnly({ children, companyId }) {
   return children;
 }
 
+function NexusGlobalOwnerOnly({ children }) {
+  const { user, booting } = useAuth();
+  if (booting || user === null) return <RouteLoading />;
+  if (!isNexusGlobalOwner(user)) return <Navigate to="/" replace />;
+  return children;
+}
+
 function CompanyChemicalPage({ children }) {
   const { user } = useAuth();
   const companyId = user?._active_company_id || user?.company_id;
@@ -295,7 +303,7 @@ function AppRouter() {
           <Route path="/worker-access/:token" element={<Suspense fallback={<RouteLoading />}><Login /></Suspense>} />
           <Route path="/shared-invoice/:token" element={<SharedInvoiceErrorBoundary><Suspense fallback={<RouteLoading />}><SharedInvoice /></Suspense></SharedInvoiceErrorBoundary>} />
           <Route path="/shared-warehouse-report/:token" element={<Suspense fallback={<RouteLoading />}><SharedWarehouseReport /></Suspense>} />
-          <Route path="/nexus/*" element={<Protected><GlobalOwnerOnly><Suspense fallback={<RouteLoading />}><Nexus /></Suspense></GlobalOwnerOnly></Protected>} />
+          <Route path="/nexus/*" element={<Protected><NexusGlobalOwnerOnly><Suspense fallback={<RouteLoading />}><Nexus /></Suspense></NexusGlobalOwnerOnly></Protected>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
             <Route path="/assistant" element={<GlobalOwnerOnly companyId="superiqfoam"><Assistant /></GlobalOwnerOnly>} />

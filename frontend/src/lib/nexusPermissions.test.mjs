@@ -26,10 +26,16 @@ test("financial business summaries are reserved for an active owner role", () =>
 test("NEXUS access is limited to the primary Super IQ-FOAM owner, regardless of active company", () => {
   assert.equal(isNexusGlobalOwner({
     is_primary_owner: true,
+    is_owner: true,
     is_worker: false,
     company_ids: ["superiqfoam", "imraan-plastics"],
     _active_company_id: "imraan-plastics",
   }), true);
+  assert.equal(isNexusGlobalOwner({
+    is_primary_owner: true,
+    is_owner: false,
+    company_ids: ["superiqfoam"],
+  }), false);
   assert.equal(isNexusGlobalOwner({ is_primary_owner: false, company_ids: ["superiqfoam"] }), false);
   assert.equal(isNexusGlobalOwner({ is_primary_owner: true, is_worker: true, company_ids: ["superiqfoam"] }), false);
   assert.equal(isNexusGlobalOwner({ is_primary_owner: true, company_ids: ["imraan-plastics"] }), false);
