@@ -1356,9 +1356,6 @@ export default function Nexus() {
                 </button>
               );
             })}
-            <Link to="/" className="nexus-side-link" aria-label="Exit NEXUS and return to ERP" title="Back to ERP">
-              <ArrowLeft size={17} /><span>Back to ERP</span>
-            </Link>
           </nav>
           <div className="nexus-profile">
             <span className="nexus-avatar">{greetingName.slice(0, 1).toUpperCase()}</span>
@@ -1380,6 +1377,9 @@ export default function Nexus() {
                 </div>
               )}
             </div>
+            <Link to="/" className="nexus-exit-link" aria-label="Exit NEXUS and return to ERP">
+              <ArrowLeft size={16} /><span>Back to ERP</span>
+            </Link>
             {user?.can_switch_company && !user?.is_worker && authorizedProfiles.length > 1 && (
               <label className="flex min-w-0 max-w-[108px] items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2 py-2 text-xs text-slate-400 sm:max-w-48 sm:gap-2 sm:px-3">
                 <Building2 size={15} className="shrink-0 text-violet-300" />
