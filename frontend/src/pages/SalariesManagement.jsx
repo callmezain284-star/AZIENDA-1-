@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   BadgeCheck, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight,
-  Download, History, Search, SlidersHorizontal, Trash2, Wallet,
+  Download, History, RefreshCw, Search, SlidersHorizontal, Trash2, Wallet,
 } from "lucide-react";
 import { api, apiError } from "@/lib/api";
 import { fmtMoney, today } from "@/lib/format";
@@ -1260,6 +1260,100 @@ export default function SalariesManagement() {
     }
   };
 
+  const downloadManualSalaryCount = async () => {
+    if (!period || !report) return toast.error("Load a valid payroll period first.");
+    try {
+      const { jsPDF } = await import("jspdf");
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+      const pageWidth = pdf.internal.pageSize.getWidth();
+      const pageHeight = pdf.internal.pageSize.getHeight();
+      const margin = 13;
+      const title = "Manual Salary Count";
+      const drawPageHeading = (continued = false) => {
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(21);
+        pdf.setTextColor(27, 48, 39);
+        pdf.text(title + (continued ? " - continued" : ""), margin, 18);
+        pdf.setFont("helvetica", "normal");
+        pdf.setFontSize(12);
+        pdf.setTextColor(75, 85, 78);
+        pdf.text("Pay period: " + period.start + " to " + period.end, margin, 27);
+        if (!continued) {
+          pdf.text("Generated: " + today(), pageWidth - margin, 27, { align: "right" });
+        }
+      };
+      drawPageHeading();
+      pdf.setFillColor(231, 246, 239);
+      pdf.roundedRect(margin, 34, pageWidth - margin * 2, 20, 2, 2, "F");
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(10);
+      pdf.setTextColor(75, 85, 78);
+      pdf.text("TOTAL SALARY TO PAY", margin + 4, 42);
+      pdf.setFontSize(16);
+      pdf.setTextColor(27, 48, 39);
+      pdf.text(fmtMoney(totals.netCents / 100), margin + 4, 50);
+
+      let y = 63;
+      for (const row of reportRows) {
+        const employee = row.employee;
+        const balanceCents = cents(employee.balance ?? employee.balance_before_period ?? 0);
+        const hasBalance = balanceCents !== 0;
+        const cardWidth = pageWidth - margin * 2;
+        const salaryColumnWidth = 65;
+        const nameX = margin + 5;
+        const balanceColumnWidth = 37;
+        const nameWidth = cardWidth - salaryColumnWidth - (hasBalance ? balanceColumnWidth + 20 : 18);
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(18);
+        const nameLines = pdf.splitTextToSize(String(employee.name || "Unnamed"), nameWidth);
+        const cardHeight = Math.max(29, 12 + nameLines.length * 8);
+        if (y + cardHeight > pageHeight - margin) {
+          pdf.addPage("a4", "portrait");
+          drawPageHeading(true);
+          y = 35;
+        }
+
+        pdf.setFillColor(250, 252, 251);
+        pdf.setDrawColor(211, 221, 216);
+        pdf.roundedRect(margin, y, cardWidth, cardHeight, 2, 2, "FD");
+        pdf.setTextColor(27, 39, 33);
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(18);
+        pdf.text(nameLines, nameX, y + 9);
+        if (hasBalance) {
+          pdf.setTextColor(196, 35, 45);
+          const balanceText = "BALANCE " + fmtMoney(balanceCents / 100);
+          const balanceX = nameX + nameWidth + 5;
+          pdf.setFontSize(11);
+          while (pdf.getTextWidth(balanceText) > balanceColumnWidth && pdf.getFontSize() > 8) {
+            pdf.setFontSize(pdf.getFontSize() - 1);
+          }
+          pdf.text(balanceText, balanceX, y + 9);
+        }
+        pdf.setDrawColor(222, 229, 225);
+        pdf.line(margin + cardWidth - salaryColumnWidth - 5, y + 4, margin + cardWidth - salaryColumnWidth - 5, y + cardHeight - 4);
+        const salaryRight = margin + cardWidth - 5;
+        pdf.setTextColor(86, 98, 91);
+        pdf.setFontSize(9);
+        pdf.text("SALARY TO PAY", salaryRight, y + cardHeight / 2 - 3, { align: "right" });
+        pdf.setTextColor(17, 47, 35);
+        pdf.setFontSize(23);
+        const salaryText = fmtMoney(row.netCents / 100);
+        while (pdf.getTextWidth(salaryText) > salaryColumnWidth - 10 && pdf.getFontSize() > 14) {
+          pdf.setFontSize(pdf.getFontSize() - 1);
+        }
+        pdf.text(salaryText, salaryRight, y + cardHeight / 2 + 6, { align: "right" });
+        y += cardHeight + 3;
+      }
+
+      const keyLabel = payrollKey.replace(":", "-");
+      pdf.save("manual-salary-count-" + keyLabel + ".pdf");
+      toast.success("Manual salary count downloaded.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : apiError(error));
+    }
+  };
+
   return (
     <div className="mx-auto max-w-7xl space-y-6 pb-6" data-testid="salary-management">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -1268,20 +1362,27 @@ export default function SalariesManagement() {
           <h2 className="mt-1 font-display text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">Salaries</h2>
           <p className="mt-2 text-sm text-slate-500">Manage employee salaries and payroll periods.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Btn variant={view === "payroll" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("payroll")} data-testid="salary-view-payroll"><Wallet size={15} /> Payroll</Btn>
-          <Btn variant={view === "history" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("history")} data-testid="salary-view-history"><History size={15} /> Payment history</Btn>
-          {view === "payroll" && <Btn
-            variant="outline"
-            className="rounded-xl"
-            disabled={loading || !report}
-            onClick={async () => {
-              const refreshed = await reload();
-              if (refreshed) toast.success("Salary status updated from saved payments.");
-            }}
-            data-testid="salary-refresh"
-          ><History size={15} /> Update salary</Btn>}
-          {view === "payroll" && <Btn className="rounded-xl bg-slate-950 text-white hover:bg-slate-800" disabled={loading || !report || !reportRows.length} onClick={downloadReport} data-testid="salary-download-report"><Download size={15} /> Download report</Btn>}
+        <div className="flex w-full flex-col gap-3 sm:w-auto sm:items-end">
+          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+            <Btn variant={view === "payroll" ? "primary" : "outline"} className="h-10 flex-1 rounded-lg px-4 sm:flex-none" onClick={() => setView("payroll")} data-testid="salary-view-payroll"><Wallet size={15} /> Payroll</Btn>
+            {view === "payroll" && <Btn className="h-10 min-w-0 flex-1 rounded-lg bg-slate-950 px-3 text-white hover:bg-slate-800 whitespace-nowrap sm:flex-none" disabled={loading || !report || !reportRows.length} onClick={downloadReport} data-testid="salary-download-report"><Download size={15} /> Download report</Btn>}
+          </div>
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+            {view === "payroll" && <Btn
+              variant="outline"
+              className="h-10 w-full rounded-lg px-3 sm:w-auto"
+              disabled={loading || !report}
+              onClick={async () => {
+                const refreshed = await reload();
+                if (refreshed) toast.success("Salary status updated from saved payments.");
+              }}
+              data-testid="salary-refresh"
+            ><RefreshCw size={15} /> Update salary</Btn>}
+            <div role="group" aria-label="Salary tools" className="flex w-full flex-wrap gap-2 rounded-xl border border-slate-200 bg-slate-50 p-1 sm:w-auto">
+              {view === "payroll" && <Btn variant="outline" className="h-10 min-w-0 flex-1 rounded-lg px-3 whitespace-nowrap sm:flex-none" disabled={loading || !report || !reportRows.length} onClick={downloadManualSalaryCount} data-testid="salary-manual-count-download"><Download size={15} /> Manual salary count</Btn>}
+              <Btn variant={view === "history" ? "primary" : "outline"} className="h-10 min-w-0 flex-1 rounded-lg px-3 whitespace-nowrap sm:flex-none" onClick={() => setView("history")} data-testid="salary-view-history"><History size={15} /> Payment history</Btn>
+            </div>
+          </div>
         </div>
       </div>
 

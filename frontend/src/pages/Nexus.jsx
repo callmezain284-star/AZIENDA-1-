@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
-  Activity, ArrowUpRight, BadgeDollarSign, Bell, BellRing, BookOpen, Building2,
+  Activity, ArrowLeft, ArrowUpRight, BadgeDollarSign, Bell, BellRing, BookOpen, Building2,
   CalendarDays, Check, CheckCircle2, Circle, ClipboardList, Clock3, Copy, ExternalLink, Files,
   Factory, FilePlus2, Gauge, LayoutDashboard, Lightbulb, Package, Plus, RefreshCw,
   Search, Settings2, Sparkles, Target, Trash2, Users, X,
@@ -1356,6 +1356,9 @@ export default function Nexus() {
                 </button>
               );
             })}
+            <Link to="/" className="nexus-side-link" aria-label="Exit NEXUS and return to ERP" title="Back to ERP">
+              <ArrowLeft size={17} /><span>Back to ERP</span>
+            </Link>
           </nav>
           <div className="nexus-profile">
             <span className="nexus-avatar">{greetingName.slice(0, 1).toUpperCase()}</span>
